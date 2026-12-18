@@ -17,7 +17,10 @@ App 內不播放影片。
 
 - 預設訂閱頻道：PanSci 泛科學、Microsoft（官方）
 - 可自行新增最多 **5 個**頻道（加上預設共 7 個），清單存在本機
-  （shared_preferences）；新增時可貼 channel ID 或頻道網址
+  （shared_preferences，含頻道名稱）
+- 新增訂閱時可輸入**頻道名稱**（例如「泛科學」）或 **@handle**，
+  App 會到 YouTube 搜尋並列出候選頻道（頭像 / 名稱 / handle / 訂閱數），
+  點選即加入該頻道的 Atom feed；也可直接貼 channel ID 或頻道網址
 - 合併所有頻道最新影片，依發布時間由新到舊排序，關鍵字搜尋
   （標題 / 頻道 / 簡介，不分大小寫）
 - 「只看長片」開關：排除 Shorts（UULF 播放清單，見下方說明）
@@ -53,9 +56,16 @@ Channel ID 是 `UC` 開頭、共 24 個字元的字串。
    `UC...` 那串就是。
 2. 若網址是 `@handle` 形式：到頻道「關於」頁使用分享連結查看，
    或檢視頁面原始碼搜尋 `channelId`。
-3. 本 App v1 **不支援**直接輸入 `@handle`（需要額外解析），
-   新增頻道時請貼 channel ID 或 `youtube.com/channel/UC...` 網址，
-   App 會自動擷取其中的 ID。
+3. 一般情況不需要自己找 ID：在新增頻道欄位輸入頻道名稱或 `@handle`，
+   App 會搜尋並列出候選，點選即可加入。
+
+### 頻道名稱搜尋說明
+
+名稱 / `@handle` 搜尋不需要 Google API / API key，作法是抓取 YouTube
+搜尋結果頁（頻道篩選）並解析頁面內嵌的 `ytInitialData` JSON 裡的
+`channelRenderer`；`@handle` 則先抓頻道頁解析 channel ID，失敗再退回搜尋。
+這是非官方的頁面結構，YouTube 改版時搜尋可能失效——屆時仍可手動貼
+channel ID 或頻道網址新增，已訂閱頻道的影片列表不受影響。
 
 ## 專案結構
 
@@ -134,7 +144,7 @@ Flutter 範本的 release build 預設使用 **debug 簽章**，產出的 APK
 ## 測試
 
 ```powershell
-cd rust; cargo test; cd ..   # Atom 解析 / 去重排序過濾 / feed URL（離線 fixture）
+cd rust; cargo test; cd ..   # Atom 解析 / 去重排序過濾 / 頻道搜尋解析（離線 fixture）
 flutter test                 # channel ID 擷取與預設頻道設定
 flutter analyze
 ```

@@ -7,8 +7,8 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `attr`, `local_name`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `eq`, `fmt`
+// These functions are ignored because they are not marked as `pub`: `append_text`, `attr`, `collect_channel_renderers`, `extract_channel_id_from_handle_page`, `extract_meta_content`, `extract_yt_initial_data`, `fetch_handle_candidate`, `fetch_html`, `local_name`, `parse_channel_renderer`, `parse_search_results`, `percent_encode`, `take_channel_id`, `text_of`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `eq`, `eq`, `fmt`, `fmt`
 
 /// 由 channel ID 組 feed URL。`long_only = true` 時用 UULF 播放清單排除 Shorts。
 Future<String> feedUrlForChannel({
@@ -48,6 +48,62 @@ Future<List<Video>> fetchVideos({
   feedUrls: feedUrls,
   keyword: keyword,
 );
+
+/// 用頻道名稱或 `@handle` 搜尋頻道（不需要 Google API / API key）。
+///
+/// 作法：抓 YouTube 搜尋結果頁（`sp=EgIQAg%3D%3D` 為「頻道」篩選），
+/// 解析頁面內嵌的 `ytInitialData` JSON 裡的 `channelRenderer`。
+/// 這是非官方的頁面結構，YouTube 改版時可能失效；失效時使用者仍可
+/// 手動貼 channel ID 或頻道網址新增。
+///
+/// `query` 以 `@` 開頭時先抓 `youtube.com/<handle>` 頻道頁解析 channel ID，
+/// 成功回傳單一候選；失敗則退回一般搜尋。
+Future<List<ChannelCandidate>> searchChannels({required String query}) =>
+    RustLib.instance.api.crateApiYoutubeSearchChannels(query: query);
+
+/// 頻道搜尋候選（新增訂閱時讓使用者挑選）。
+class ChannelCandidate {
+  final String channelId;
+  final String title;
+
+  /// 例如 `@PanSci`，抓不到時為空字串。
+  final String handle;
+  final String description;
+  final String thumbnailUrl;
+
+  /// 例如 `123萬位訂閱者`，抓不到時為空字串。
+  final String subscriberText;
+
+  const ChannelCandidate({
+    required this.channelId,
+    required this.title,
+    required this.handle,
+    required this.description,
+    required this.thumbnailUrl,
+    required this.subscriberText,
+  });
+
+  @override
+  int get hashCode =>
+      channelId.hashCode ^
+      title.hashCode ^
+      handle.hashCode ^
+      description.hashCode ^
+      thumbnailUrl.hashCode ^
+      subscriberText.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ChannelCandidate &&
+          runtimeType == other.runtimeType &&
+          channelId == other.channelId &&
+          title == other.title &&
+          handle == other.handle &&
+          description == other.description &&
+          thumbnailUrl == other.thumbnailUrl &&
+          subscriberText == other.subscriberText;
+}
 
 /// 一支影片（對應 Atom feed 的一個 `<entry>`）。
 class Video {
