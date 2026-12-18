@@ -1,0 +1,10 @@
+.git/
+.dart_tool/
+.flutter-plugins-dependencies
+build/
+dist/
+rust/target/
+**/target/
+.idea/
+*.iml
+android/local.properties

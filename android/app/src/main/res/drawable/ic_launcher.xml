@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Placeholder launcher icon (vector, so it can live in git as text).
+     Replace with a real icon before release. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FF0000"
+        android:pathData="M14,30h80a8,8 0,0 1,8 8v32a8,8 0,0 1,-8 8H14a8,8 0,0 1,-8 -8V38a8,8 0,0 1,8 -8z"/>
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M45,42l28,12 -28,12z"/>
+</vector>
