@@ -1,0 +1,27 @@
+# Build the Android APK in Docker; the result lands in ./dist on the host.
+# Usage: docker compose run --rm build-apk
+#        BUILD_MODE=debug docker compose run --rm build-apk
+services:
+  build-apk:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: flutter_rust_demo-build-apk
+    environment:
+      BUILD_MODE: ${BUILD_MODE:-release}
+    volumes:
+      # Source tree (so code changes do not require an image rebuild).
+      - .:/app
+      # APK output on the host.
+      - ./dist:/dist
+      # Caches, kept between runs.
+      - pub-cache:/home/builder/.pub-cache
+      - gradle-cache:/home/builder/.gradle
+      - cargo-registry:/opt/cargo/registry
+      - cargo-git:/opt/cargo/git
+
+volumes:
+  pub-cache:
+  gradle-cache:
+  cargo-registry:
+  cargo-git:
