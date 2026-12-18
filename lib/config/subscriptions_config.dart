@@ -14,7 +14,7 @@ class ChannelSubscription {
     this.isSeed = false,
   });
 
-  /// 顯示名稱。使用者新增的頻道在抓到 feed 前先用 channel ID 顯示。
+  /// 顯示名稱。搜尋新增時為頻道名；直接貼 ID 時先用 channel ID 顯示。
   final String name;
   final String channelId;
 
@@ -42,7 +42,8 @@ final RegExp _channelIdPattern = RegExp(r'UC[A-Za-z0-9_-]{22}');
 ///
 /// 支援 `UC...` 本身，以及含有 `UC...` 的 URL，
 /// 例如 `https://www.youtube.com/channel/UC...`。
-/// `@handle` 形式無法直接換算，回傳 `null`（v1 不做 handle 解析）。
+/// `@handle` / 頻道名稱無法直接換算，回傳 `null`，
+/// 由搜尋流程（Rust `search_channels`）解析成候選頻道。
 String? extractChannelId(String input) {
   final match = _channelIdPattern.firstMatch(input.trim());
   return match?.group(0);

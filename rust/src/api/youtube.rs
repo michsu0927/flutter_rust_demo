@@ -252,6 +252,264 @@ pub fn fetch_videos(feed_urls: Vec<String>, keyword: String) -> Result<Vec<Video
 }
 
 
+/// 頻道搜尋候選（新增訂閱時讓使用者挑選）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChannelCandidate {
+    pub channel_id: String,
+    pub title: String,
+    /// 例如 `@PanSci`，抓不到時為空字串。
+    pub handle: String,
+    pub description: String,
+    pub thumbnail_url: String,
+    /// 例如 `123萬位訂閱者`，抓不到時為空字串。
+    pub subscriber_text: String,
+}
+
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
+    AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const MAX_CHANNEL_CANDIDATES: usize = 10;
+
+/// 用頻道名稱或 `@handle` 搜尋頻道（不需要 Google API / API key）。
+///
+/// 作法：抓 YouTube 搜尋結果頁（`sp=EgIQAg%3D%3D` 為「頻道」篩選），
+/// 解析頁面內嵌的 `ytInitialData` JSON 裡的 `channelRenderer`。
+/// 這是非官方的頁面結構，YouTube 改版時可能失效；失效時使用者仍可
+/// 手動貼 channel ID 或頻道網址新增。
+///
+/// `query` 以 `@` 開頭時先抓 `youtube.com/<handle>` 頻道頁解析 channel ID，
+/// 成功回傳單一候選；失敗則退回一般搜尋。
+pub fn search_channels(query: String) -> Result<Vec<ChannelCandidate>, String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(15))
+        .user_agent(BROWSER_USER_AGENT)
+        .build();
+
+    if let Some(handle) = query.strip_prefix('@') {
+        let handle = handle.trim().trim_end_matches('/');
+        if !handle.is_empty() {
+            if let Ok(candidate) = fetch_handle_candidate(&agent, handle) {
+                return Ok(vec![candidate]);
+            }
+            // handle 解析失敗就退回搜尋，讓使用者從候選清單挑。
+        }
+    }
+
+    let url = format!(
+        "https://www.youtube.com/results?search_query={}&sp=EgIQAg%3D%3D",
+        percent_encode(query)
+    );
+    let html = fetch_html(&agent, &url)?;
+    Ok(parse_search_results(&html))
+}
+
+fn fetch_html(agent: &ureq::Agent, url: &str) -> Result<String, String> {
+    agent
+        .get(url)
+        .set("Accept-Language", "zh-TW,zh;q=0.9,en;q=0.8")
+        .call()
+        .map_err(|e| format!("抓取 YouTube 頁面失敗：{e}"))?
+        .into_string()
+        .map_err(|e| format!("讀取 YouTube 回應失敗：{e}"))
+}
+
+fn fetch_handle_candidate(
+    agent: &ureq::Agent,
+    handle: &str,
+) -> Result<ChannelCandidate, String> {
+    let url = format!("https://www.youtube.com/@{}", percent_encode(handle));
+    let html = fetch_html(agent, &url)?;
+    let channel_id = extract_channel_id_from_handle_page(&html)
+        .ok_or_else(|| format!("無法從 @{handle} 頻道頁解析 channel ID"))?;
+    Ok(ChannelCandidate {
+        channel_id,
+        title: extract_meta_content(&html, "og:title")
+            .unwrap_or_else(|| format!("@{handle}")),
+        handle: format!("@{handle}"),
+        description: extract_meta_content(&html, "og:description").unwrap_or_default(),
+        thumbnail_url: extract_meta_content(&html, "og:image").unwrap_or_default(),
+        subscriber_text: String::new(),
+    })
+}
+
+/// 從搜尋結果頁 HTML 解析頻道候選（純函式，可離線測試）。
+/// 依 channel_id 去重，最多回傳 [`MAX_CHANNEL_CANDIDATES`] 個。
+fn parse_search_results(html: &str) -> Vec<ChannelCandidate> {
+    let Some(data) = extract_yt_initial_data(html) else {
+        return Vec::new();
+    };
+    let mut candidates = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    collect_channel_renderers(&data, &mut candidates, &mut seen);
+    candidates
+}
+
+/// 取出頁面內嵌的 `ytInitialData` JSON。
+fn extract_yt_initial_data(html: &str) -> Option<serde_json::Value> {
+    let marker = html.find("ytInitialData")?;
+    let rest = &html[marker..];
+    let start = rest.find('{')?;
+    // 只解析第一個 JSON 值，後面的 `;</script>` 等尾巴自動忽略。
+    let mut stream =
+        serde_json::Deserializer::from_str(&rest[start..]).into_iter::<serde_json::Value>();
+    stream.next()?.ok()
+}
+
+fn collect_channel_renderers(
+    value: &serde_json::Value,
+    out: &mut Vec<ChannelCandidate>,
+    seen: &mut HashSet<String>,
+) {
+    if out.len() >= MAX_CHANNEL_CANDIDATES {
+        return;
+    }
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(renderer) = map.get("channelRenderer") {
+                if let Some(candidate) = parse_channel_renderer(renderer) {
+                    if seen.insert(candidate.channel_id.clone()) {
+                        out.push(candidate);
+                    }
+                }
+            }
+            for child in map.values() {
+                collect_channel_renderers(child, out, seen);
+                if out.len() >= MAX_CHANNEL_CANDIDATES {
+                    return;
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for child in items {
+                collect_channel_renderers(child, out, seen);
+                if out.len() >= MAX_CHANNEL_CANDIDATES {
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_channel_renderer(renderer: &serde_json::Value) -> Option<ChannelCandidate> {
+    let channel_id = renderer.get("channelId")?.as_str()?.trim().to_string();
+    if channel_id.is_empty() {
+        return None;
+    }
+    let title = text_of(renderer.get("title")).unwrap_or_default();
+    let handle = renderer
+        .pointer("/navigationEndpoint/browseEndpoint/canonicalBaseUrl")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim_start_matches('/').to_string())
+        .unwrap_or_default();
+    let thumbnail_url = renderer
+        .pointer("/thumbnail/thumbnails")
+        .and_then(|v| v.as_array())
+        .and_then(|thumbs| thumbs.last())
+        .and_then(|t| t.get("url"))
+        .and_then(|v| v.as_str())
+        .map(|url| {
+            if let Some(rest) = url.strip_prefix("//") {
+                format!("https://{rest}")
+            } else {
+                url.to_string()
+            }
+        })
+        .unwrap_or_default();
+    Some(ChannelCandidate {
+        channel_id,
+        title,
+        handle,
+        description: text_of(renderer.get("descriptionSnippet")).unwrap_or_default(),
+        thumbnail_url,
+        subscriber_text: text_of(renderer.get("subscriberCountText")).unwrap_or_default(),
+    })
+}
+
+/// YouTube 文字節點有 `simpleText` 與 `runs[].text` 兩種形狀，都支援。
+fn text_of(value: Option<&serde_json::Value>) -> Option<String> {
+    let value = value?;
+    if let Some(s) = value.get("simpleText").and_then(|v| v.as_str()) {
+        return Some(s.to_string());
+    }
+    let runs = value.get("runs")?.as_array()?;
+    let text: String = runs
+        .iter()
+        .filter_map(|run| run.get("text").and_then(|t| t.as_str()))
+        .collect();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// 從 `@handle` 頻道頁 HTML 解析 channel ID（純函式，可離線測試）。
+fn extract_channel_id_from_handle_page(html: &str) -> Option<String> {
+    for marker in [
+        "\"channelId\":\"",
+        "\"externalId\":\"",
+        "feeds/videos.xml?channel_id=",
+    ] {
+        let mut search_from = 0;
+        while let Some(pos) = html[search_from..].find(marker) {
+            let start = search_from + pos + marker.len();
+            if let Some(id) = take_channel_id(&html[start..]) {
+                return Some(id);
+            }
+            search_from = start;
+        }
+    }
+    None
+}
+
+/// 取開頭的 `UC` + 22 個合法字元（共 24 字元）。
+fn take_channel_id(s: &str) -> Option<String> {
+    let id: String = s
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if id.len() == 24 && id.starts_with("UC") {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+fn extract_meta_content(html: &str, property: &str) -> Option<String> {
+    let marker = format!("property=\"{property}\"");
+    let pos = html.find(&marker)?;
+    let rest = &html[pos..];
+    let content_start = rest.find("content=\"")? + "content=\"".len();
+    let rest = &rest[content_start..];
+    let end = rest.find('"')?;
+    let raw = &rest[..end];
+    Some(
+        raw.replace("&amp;", "&")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">"),
+    )
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::new();
+    for byte in s.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
 fn append_text(v: &mut Video, tag: &str, in_author: bool, text: &str) {
     // 文字可能被 entity 切成多個事件，所以 append 累積，entry 結束時再 trim。
     match tag {
@@ -347,6 +605,84 @@ mod tests {
         assert_eq!(
             feed_url_for_playlist("PL123".to_string()),
             "https://www.youtube.com/feeds/videos.xml?playlist_id=PL123"
+        );
+    }
+
+    const SEARCH_HTML: &str = r#"<html><head><script>var ytInitialData = {"contents":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[
+      {"channelRenderer":{"channelId":"UCuHHKbwC0TWjeqxbqdO-N_g","title":{"simpleText":"PanSci 泛科學"},"thumbnail":{"thumbnails":[{"url":"//yt3.ggpht.com/small.jpg"},{"url":"//yt3.ggpht.com/large.jpg"}]},"descriptionSnippet":{"runs":[{"text":"用科學"},{"text":"看世界"}]},"subscriberCountText":{"simpleText":"123萬位訂閱者"},"navigationEndpoint":{"browseEndpoint":{"canonicalBaseUrl":"/@PanSci"}}}},
+      {"channelRenderer":{"channelId":"UCFtEEv80fQVKkD4h1PF-Xqw","title":{"runs":[{"text":"Microsoft"}]},"thumbnail":{"thumbnails":[{"url":"https://yt3.ggpht.com/ms.jpg"}]},"subscriberCountText":{"simpleText":"2.2M subscribers"},"navigationEndpoint":{"browseEndpoint":{"canonicalBaseUrl":"/@microsoft"}}}},
+      {"channelRenderer":{"channelId":"UCuHHKbwC0TWjeqxbqdO-N_g","title":{"simpleText":"PanSci 泛科學（重複）"}}}
+    ]}}]}}};</script></head></html>"#;
+
+    #[test]
+    fn parse_search_results_dedupes_and_extracts_fields() {
+        let candidates = parse_search_results(SEARCH_HTML);
+        assert_eq!(candidates.len(), 2, "duplicate channelId should be deduped");
+
+        let pansci = &candidates[0];
+        assert_eq!(pansci.channel_id, "UCuHHKbwC0TWjeqxbqdO-N_g");
+        assert_eq!(pansci.title, "PanSci 泛科學");
+        assert_eq!(pansci.handle, "@PanSci");
+        assert_eq!(pansci.description, "用科學看世界");
+        assert_eq!(pansci.thumbnail_url, "https://yt3.ggpht.com/large.jpg");
+        assert_eq!(pansci.subscriber_text, "123萬位訂閱者");
+
+        let microsoft = &candidates[1];
+        assert_eq!(microsoft.channel_id, "UCFtEEv80fQVKkD4h1PF-Xqw");
+        assert_eq!(microsoft.title, "Microsoft");
+        assert_eq!(microsoft.handle, "@microsoft");
+        assert_eq!(microsoft.description, "");
+    }
+
+    #[test]
+    fn parse_search_results_without_initial_data_is_empty() {
+        assert!(parse_search_results("<html>no data</html>").is_empty());
+    }
+
+    #[test]
+    fn extract_channel_id_from_handle_page_variants() {
+        let by_channel_id =
+            r#"<script>{"channelId":"UCuHHKbwC0TWjeqxbqdO-N_g","title":"PanSci"}</script>"#;
+        assert_eq!(
+            extract_channel_id_from_handle_page(by_channel_id).as_deref(),
+            Some("UCuHHKbwC0TWjeqxbqdO-N_g")
+        );
+
+        let by_external_id = r#"<script>{"externalId":"UCFtEEv80fQVKkD4h1PF-Xqw"}</script>"#;
+        assert_eq!(
+            extract_channel_id_from_handle_page(by_external_id).as_deref(),
+            Some("UCFtEEv80fQVKkD4h1PF-Xqw")
+        );
+
+        let by_feed_link = r#"<link rel="alternate" type="application/rss+xml" href="https://www.youtube.com/feeds/videos.xml?channel_id=UCuHHKbwC0TWjeqxbqdO-N_g">"#;
+        assert_eq!(
+            extract_channel_id_from_handle_page(by_feed_link).as_deref(),
+            Some("UCuHHKbwC0TWjeqxbqdO-N_g")
+        );
+
+        assert_eq!(extract_channel_id_from_handle_page("<html></html>"), None);
+    }
+
+    #[test]
+    fn percent_encode_query() {
+        assert_eq!(percent_encode("泛科學"), "%E6%B3%9B%E7%A7%91%E5%AD%B8");
+        assert_eq!(percent_encode("a b&c"), "a%20b%26c");
+    }
+
+    /// 實打 YouTube 搜尋（需要網路，預設略過）：
+    /// `cargo test search_channels_live -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn search_channels_live() {
+        let candidates = search_channels("泛科學".to_string()).expect("live search");
+        for c in &candidates {
+            println!("{} {} {}", c.channel_id, c.title, c.handle);
+        }
+        assert!(
+            candidates
+                .iter()
+                .any(|c| c.channel_id == "UCuHHKbwC0TWjeqxbqdO-N_g"),
+            "PanSci should be among candidates: {candidates:?}"
         );
     }
 

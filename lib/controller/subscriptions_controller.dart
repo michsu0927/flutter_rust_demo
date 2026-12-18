@@ -1,9 +1,12 @@
+import 'dart:convert';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../config/subscriptions_config.dart';
 
 const _userChannelIdsKey = 'user_channel_ids';
+const _userChannelsKey = 'user_channels_v2';
 const _longOnlyKey = 'long_only';
 
 /// 訂閱頻道清單：預設頻道 + 使用者新增（最多 [maxUserChannels] 個，本機持久化）。
@@ -11,9 +14,32 @@ class SubscriptionsController extends AsyncNotifier<List<ChannelSubscription>> {
   @override
   Future<List<ChannelSubscription>> build() async {
     final prefs = await SharedPreferences.getInstance();
+    return [...seedChannels, ..._readUserChannels(prefs)];
+  }
+
+  /// 讀取使用者新增的頻道（v2 含名稱；相容 v1 只存 ID 的舊格式）。
+  List<ChannelSubscription> _readUserChannels(SharedPreferences prefs) {
+    final raw = prefs.getString(_userChannelsKey);
+    if (raw != null) {
+      try {
+        final decoded = jsonDecode(raw) as List<dynamic>;
+        return [
+          for (final entry in decoded.take(maxUserChannels))
+            if (entry is Map<String, dynamic> && entry['channelId'] is String)
+              ChannelSubscription(
+                name: (entry['name'] as String?)?.trim().isNotEmpty == true
+                    ? entry['name'] as String
+                    : entry['channelId'] as String,
+                channelId: entry['channelId'] as String,
+              ),
+        ];
+      } catch (_) {
+        // 損壞的本機資料就當作沒有使用者頻道，不讓 App 開不起來。
+        return const [];
+      }
+    }
     final userIds = prefs.getStringList(_userChannelIdsKey) ?? const [];
     return [
-      ...seedChannels,
       for (final id in userIds.take(maxUserChannels))
         ChannelSubscription(name: id, channelId: id),
     ];
@@ -28,13 +54,19 @@ class SubscriptionsController extends AsyncNotifier<List<ChannelSubscription>> {
 
   /// 新增頻道。[input] 可為 channel ID 或含有 channel ID 的頻道 URL。
   /// 成功回傳 `null`，失敗回傳錯誤訊息（給 UI 顯示）。
+  /// 頻道名稱 / `@handle` 請先經搜尋取得候選，再呼叫 [addChannelById]。
   Future<String?> addChannel(String input) async {
     final channelId = extractChannelId(input);
     if (channelId == null) {
-      return '找不到 channel ID。請貼上 UC 開頭的 channel ID，'
-          '或 https://www.youtube.com/channel/UC... 形式的頻道網址'
-          '（@handle 目前不支援）。';
+      return '找不到 channel ID。請輸入頻道名稱或 @handle 搜尋，'
+          '或貼上 UC 開頭的 channel ID / 頻道網址。';
     }
+    return addChannelById(channelId);
+  }
+
+  /// 以已知 channel ID 新增（直接輸入或搜尋候選點選都走這裡）。
+  /// [name] 為顯示名稱（搜尋候選的頻道名），未給時先用 channel ID 顯示。
+  Future<String?> addChannelById(String channelId, {String? name}) async {
     final current = state.value ?? const <ChannelSubscription>[];
     if (current.any((c) => c.channelId == channelId)) {
       return '這個頻道已經在訂閱清單裡了。';
@@ -44,9 +76,15 @@ class SubscriptionsController extends AsyncNotifier<List<ChannelSubscription>> {
           '（加上預設頻道共 ${seedChannels.length + maxUserChannels} 個）。'
           '請先刪除一個再新增。';
     }
+    final displayName = name?.trim();
     final updated = [
       ...current,
-      ChannelSubscription(name: channelId, channelId: channelId),
+      ChannelSubscription(
+        name: (displayName == null || displayName.isEmpty)
+            ? channelId
+            : displayName,
+        channelId: channelId,
+      ),
     ];
     state = AsyncData(updated);
     await _persist(updated);
@@ -65,9 +103,18 @@ class SubscriptionsController extends AsyncNotifier<List<ChannelSubscription>> {
 
   Future<void> _persist(List<ChannelSubscription> channels) async {
     final prefs = await SharedPreferences.getInstance();
+    final userChannels = channels.where((c) => !c.isSeed).toList();
+    await prefs.setString(
+      _userChannelsKey,
+      jsonEncode([
+        for (final c in userChannels)
+          {'name': c.name, 'channelId': c.channelId},
+      ]),
+    );
+    // 同步寫舊格式 ID 清單，讓降版時也讀得到。
     await prefs.setStringList(
       _userChannelIdsKey,
-      channels.where((c) => !c.isSeed).map((c) => c.channelId).toList(),
+      userChannels.map((c) => c.channelId).toList(),
     );
   }
 }

@@ -4,8 +4,13 @@ import 'package:material_ui/material_ui.dart';
 
 import '../config/subscriptions_config.dart';
 import '../controller/subscriptions_controller.dart';
+import '../service/youtube_service.dart';
+import '../src/rust/api/youtube.dart' show ChannelCandidate;
 
 /// 頻道設定頁：預設頻道 + 使用者新增（最多 [maxUserChannels] 個）。
+///
+/// 新增方式：輸入頻道名稱或 `@handle` 搜尋後點選候選，
+/// 或直接貼 channel ID / 頻道網址。
 class ChannelsPage extends ConsumerStatefulWidget {
   const ChannelsPage({super.key});
 
@@ -16,24 +21,83 @@ class ChannelsPage extends ConsumerStatefulWidget {
 class _ChannelsPageState extends ConsumerState<ChannelsPage> {
   final _inputController = TextEditingController();
 
+  bool _searching = false;
+  List<ChannelCandidate>? _candidates;
+  String? _searchError;
+  String _searchedQuery = '';
+
   @override
   void dispose() {
     _inputController.dispose();
     super.dispose();
   }
 
-  Future<void> _add() async {
+  void _showMessage(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  /// 輸入是 channel ID / 網址就直接新增；否則當頻道名稱或 @handle 搜尋。
+  Future<void> _addOrSearch() async {
+    final input = _inputController.text.trim();
+    if (input.isEmpty) {
+      _showMessage('請輸入頻道名稱、@handle、channel ID 或頻道網址。');
+      return;
+    }
+
+    if (extractChannelId(input) != null) {
+      final error = await ref
+          .read(subscriptionsProvider.notifier)
+          .addChannel(input);
+      if (!mounted) return;
+      if (error != null) {
+        _showMessage(error);
+      } else {
+        _inputController.clear();
+        setState(() {
+          _candidates = null;
+          _searchError = null;
+        });
+        _showMessage('已新增頻道');
+      }
+      return;
+    }
+
+    setState(() {
+      _searching = true;
+      _searchError = null;
+      _candidates = null;
+      _searchedQuery = input;
+    });
+    try {
+      final candidates = await ref
+          .read(youtubeServiceProvider)
+          .searchChannels(input);
+      if (!mounted) return;
+      setState(() => _candidates = candidates);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _searchError = '搜尋失敗：$e');
+    } finally {
+      if (mounted) setState(() => _searching = false);
+    }
+  }
+
+  Future<void> _addCandidate(ChannelCandidate candidate) async {
     final error = await ref
         .read(subscriptionsProvider.notifier)
-        .addChannel(_inputController.text);
+        .addChannelById(candidate.channelId, name: candidate.title);
     if (!mounted) return;
     if (error != null) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(error)));
+      _showMessage(error);
     } else {
       _inputController.clear();
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('已新增頻道')));
+      setState(() {
+        _candidates = null;
+        _searchError = null;
+      });
+      _showMessage('已新增頻道：${candidate.title}');
     }
   }
 
@@ -43,6 +107,10 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
     final longOnly = ref.watch(longOnlyProvider);
     final notifier = ref.watch(subscriptionsProvider.notifier);
     final remaining = subscriptions.hasValue ? notifier.remainingSlots : null;
+    final subscribedIds = {
+      for (final c in subscriptions.value ?? const <ChannelSubscription>[])
+        c.channelId,
+    };
 
     return Scaffold(
       appBar: AppBar(
@@ -105,30 +173,117 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
           TextField(
             controller: _inputController,
             decoration: const InputDecoration(
-              labelText: 'Channel ID 或頻道網址',
-              hintText: 'UC... 或 https://www.youtube.com/channel/UC...',
+              labelText: '頻道名稱、@handle、Channel ID 或頻道網址',
+              hintText: '例如：泛科學、@microsoft、UC...',
               border: OutlineInputBorder(),
             ),
-            onSubmitted: (_) => _add(),
+            onSubmitted: (_) => _addOrSearch(),
           ),
           const SizedBox(height: 8),
           FilledButton.icon(
-            onPressed: (remaining ?? 0) > 0 ? _add : null,
-            icon: const Icon(Icons.add),
+            onPressed: ((remaining ?? 0) > 0 && !_searching)
+                ? _addOrSearch
+                : null,
+            icon: _searching
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.search),
             label: Text(
-              (remaining ?? 0) > 0 ? '新增（剩 $remaining 個名額）' : '已達新增上限',
+              _searching
+                  ? '搜尋中…'
+                  : (remaining ?? 0) > 0
+                  ? '搜尋 / 新增（剩 $remaining 個名額）'
+                  : '已達新增上限',
             ),
           ),
+          if (_searchError != null) ...[
+            const SizedBox(height: 12),
+            Text(
+              _searchError!,
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
+            const Text('也可以改貼 channel ID 或頻道網址直接新增。'),
+          ],
+          if (_candidates != null) ...[
+            const SizedBox(height: 12),
+            if (_candidates!.isEmpty)
+              Text(
+                '找不到符合「$_searchedQuery」的頻道，請換個關鍵字，'
+                '或貼 channel ID / 頻道網址直接新增。',
+              )
+            else ...[
+              Text(
+                '搜尋結果（點選加入訂閱）',
+                style: Theme.of(context).textTheme.titleSmall,
+              ),
+              const SizedBox(height: 4),
+              for (final candidate in _candidates!)
+                _CandidateTile(
+                  candidate: candidate,
+                  alreadySubscribed: subscribedIds.contains(
+                    candidate.channelId,
+                  ),
+                  onTap: () => _addCandidate(candidate),
+                ),
+            ],
+          ],
           const SizedBox(height: 16),
           const Text(
-            '如何取得 Channel ID：在電腦瀏覽器開啟頻道頁，網址列若是 '
-            'youtube.com/channel/UC...，UC 開頭那串就是；'
-            '若是 @handle 形式，可在頻道「關於」頁的分享連結中查看，'
-            '或檢視頁面原始碼搜尋 "channelId"。'
-            '本 App v1 不支援直接輸入 @handle。',
+            '輸入頻道名稱或 @handle 會到 YouTube 搜尋並列出候選頻道，'
+            '點選後自動加入其 Atom feed，不需要 Google API / API key。'
+            '也可以直接貼 UC 開頭的 channel ID 或 youtube.com/channel/UC... 網址。',
           ),
         ],
       ),
+    );
+  }
+}
+
+class _CandidateTile extends StatelessWidget {
+  const _CandidateTile({
+    required this.candidate,
+    required this.alreadySubscribed,
+    required this.onTap,
+  });
+
+  final ChannelCandidate candidate;
+  final bool alreadySubscribed;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final subtitleParts = [
+      if (candidate.handle.isNotEmpty) candidate.handle,
+      if (candidate.subscriberText.isNotEmpty) candidate.subscriberText,
+      if (candidate.description.isNotEmpty) candidate.description,
+    ];
+    return ListTile(
+      leading: CircleAvatar(
+        backgroundImage: candidate.thumbnailUrl.isEmpty
+            ? null
+            : NetworkImage(candidate.thumbnailUrl),
+        onBackgroundImageError: candidate.thumbnailUrl.isEmpty
+            ? null
+            : (_, _) {},
+        child: candidate.thumbnailUrl.isEmpty
+            ? const Icon(Icons.smart_display_outlined)
+            : null,
+      ),
+      title: Text(candidate.title),
+      subtitle: subtitleParts.isEmpty
+          ? null
+          : Text(
+              subtitleParts.join(' · '),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
+      trailing: alreadySubscribed
+          ? const Chip(label: Text('已訂閱'))
+          : const Icon(Icons.add_circle_outline),
+      onTap: alreadySubscribed ? null : onTap,
     );
   }
 }
