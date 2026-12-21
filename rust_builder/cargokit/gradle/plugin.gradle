@@ -57,22 +57,25 @@ abstract class CargoKitBuildTask extends DefaultTask {
             throw new GradleException("Property 'libname' must be set on cargokit extension");
         }
 
-        def executableName = Os.isFamily(Os.FAMILY_WINDOWS) ? "run_build_tool.cmd" : "run_build_tool.sh"
+        def isWindows = Os.isFamily(Os.FAMILY_WINDOWS)
+        def executableName = isWindows ? "run_build_tool.cmd" : "run_build_tool.sh"
         def path = Paths.get(new File(pluginFile).parent, "..", executableName);
 
         def manifestDir = Paths.get(project.buildscript.sourceFile.parent, project.cargokit.manifestDir)
 
         def rootProjectDir = project.rootProject.projectDir
 
-        if (!Os.isFamily(Os.FAMILY_WINDOWS)) {
-            execOperations.exec {
-                commandLine 'chmod', '+x', path
-            }
-        }
-
         execOperations.exec {
-            executable path
-            args "build-gradle"
+            if (isWindows) {
+                executable path
+                args "build-gradle"
+            } else {
+                // Invoke via bash instead of `chmod +x` so Docker bind-mounts owned by the
+                // host UID (where non-root `chmod` fails with EPERM) work without mutating
+                // working-tree permissions.
+                executable "bash"
+                args path.toString(), "build-gradle"
+            }
             environment "CARGOKIT_ROOT_PROJECT_DIR", rootProjectDir
             environment "CARGOKIT_TOOL_TEMP_DIR", "${buildDir}/build_tool"
             environment "CARGOKIT_MANIFEST_DIR", manifestDir

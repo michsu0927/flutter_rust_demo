@@ -126,12 +126,14 @@ docker compose run --rm build-apk
 - 完成後 APK 在專案的 **`dist/app-release.apk`**。
 - 想建 debug 版：`$env:BUILD_MODE="debug"; docker compose run --rm build-apk`
   （產出 `dist/app-debug.apk`；也支援 `profile`）。
-- 第一次執行會下載並建置映像（Flutter、Android SDK/NDK、Rust 工具鏈），
+- 第一次執行會下載並建置映像（Flutter、Android SDK/NDK、Rust 工具鏈、Gradle 9.5.0），
   合計數 GB，請預留時間與磁碟空間；之後 pub / Gradle / Cargo 快取
   存在 named volumes，第二次起會快很多。
 - 映像版本已釘選：Flutter 3.50.3、JDK 21、Android platform 36、
-  build-tools 36.0.0、NDK 28.2.13676358、Rust 1.100.1
+  build-tools 36.0.0、NDK 28.2.13676358、Gradle 9.5.0、Rust 1.100.1
   （含 aarch64 / armv7 / x86_64 Android targets）。
+- 若舊版映像曾建立 `root` 擁有的 named volumes（例如 `.gradle` 權限錯誤），
+  請執行一次 `docker compose down -v` 重建快取 volumes，再執行 `docker compose run --rm build-apk`。
 
 ### 簽章注意
 
