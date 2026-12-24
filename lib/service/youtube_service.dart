@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../src/rust/api/youtube.dart' as rust_api;
@@ -15,9 +17,9 @@ class YoutubeService {
     final id = channelId.trim();
     if (longOnly && id.startsWith('UC')) {
       final rest = id.substring(2);
-      return 'https://www.youtube.com/feeds/videos.xml?playlist_id=UULF$rest';
+      return 'https://www.youtube.com/feeds/videos.xml?playlist_id=UULF${_percentEncode(rest)}';
     }
-    return 'https://www.youtube.com/feeds/videos.xml?channel_id=$id';
+    return 'https://www.youtube.com/feeds/videos.xml?channel_id=${_percentEncode(id)}';
   }
 
   /// 抓取多個頻道的最新影片（每頻道最新 15 支），合併、去重、依時間排序。
@@ -49,23 +51,58 @@ class YoutubeService {
     }
   }
 
-  /// 關鍵字過濾（標題 / 頻道 / 簡介，不分大小寫），在 Dart 端對已排序清單執行。
+  /// 依 videoId 去重、關鍵字過濾（標題 / 頻道 / 簡介，不分大小寫）、
+  /// 依 published 由新到舊排序，在 Dart 端執行（與 Rust `merge_and_filter` 同語意）。
   ///
-  /// 關鍵字為空或僅含空白時直接回傳原清單，不配置副本。
+  /// 關鍵字為空或僅含空白時不過濾，但仍去重與排序。
   List<rust_api.Video> filterVideos(
     List<rust_api.Video> videos,
     String keyword,
   ) {
     final lowerKeyword = keyword.trim().toLowerCase();
-    if (lowerKeyword.isEmpty) return videos;
-    return [
-      for (final video in videos)
-        if (video.title.toLowerCase().contains(lowerKeyword) ||
-            video.channelName.toLowerCase().contains(lowerKeyword) ||
-            video.description.toLowerCase().contains(lowerKeyword))
-          video,
-    ];
+    final seen = <String>{};
+    final filtered = <(int, rust_api.Video)>[];
+    for (var i = 0; i < videos.length; i++) {
+      final video = videos[i];
+      if (!seen.add(video.videoId)) continue;
+      if (lowerKeyword.isNotEmpty &&
+          !video.title.toLowerCase().contains(lowerKeyword) &&
+          !video.channelName.toLowerCase().contains(lowerKeyword) &&
+          !video.description.toLowerCase().contains(lowerKeyword)) {
+        continue;
+      }
+      filtered.add((i, video));
+    }
+    // published 是 RFC 3339（同為 +00:00），字串排序即時間排序；
+    // 同時間以原始順序為次序（對齊 Rust sort_by 的穩定排序）。
+    filtered.sort((a, b) {
+      final byPublished = b.$2.published.compareTo(a.$2.published);
+      return byPublished != 0 ? byPublished : a.$1.compareTo(b.$1);
+    });
+    return [for (final entry in filtered) entry.$2];
   }
+}
+
+/// Percent-encode，與 Rust 端 `percent_encode` 同規則：
+/// 僅保留 ASCII 英數與 `-_.~`，其餘 UTF-8 byte 以 `%XX` 表示。
+String _percentEncode(String value) {
+  final buffer = StringBuffer();
+  for (final byte in utf8.encode(value)) {
+    final isUnreserved =
+        (byte >= 0x41 && byte <= 0x5A) || // A-Z
+        (byte >= 0x61 && byte <= 0x7A) || // a-z
+        (byte >= 0x30 && byte <= 0x39) || // 0-9
+        byte == 0x2D || // -
+        byte == 0x5F || // _
+        byte == 0x2E || // .
+        byte == 0x7E; // ~
+    if (isUnreserved) {
+      buffer.writeCharCode(byte);
+    } else {
+      buffer.write('%${byte.toRadixString(16).toUpperCase().padLeft(2, '0')}');
+    }
+  }
+  return buffer.toString();
 }
 
 class YoutubeServiceException implements Exception {

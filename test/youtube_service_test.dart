@@ -159,6 +159,18 @@ void main() {
     });
   });
 
+    test('percent-encodes non-unreserved characters like Rust', () {
+      expect(
+        YoutubeService.feedUrlForChannel(channelId: 'UC a&b#c', longOnly: false),
+        'https://www.youtube.com/feeds/videos.xml?channel_id=UC%20a%26b%23c',
+      );
+      expect(
+        YoutubeService.feedUrlForChannel(channelId: 'UC泛科學', longOnly: true),
+        'https://www.youtube.com/feeds/videos.xml?playlist_id=UULF%E6%B3%9B%E7%A7%91%E5%AD%B8',
+      );
+    });
+  });
+
   group('YoutubeService.filterVideos parity with Rust', () {
     const service = YoutubeService();
     final sampleVideos = [
@@ -186,12 +198,16 @@ void main() {
       ),
     ];
 
-    test('returns original list directly for empty or whitespace keyword', () {
-      final emptyResult = service.filterVideos(sampleVideos, '');
-      final spaceResult = service.filterVideos(sampleVideos, '   \t\n ');
-
-      expect(identical(emptyResult, sampleVideos), isTrue);
-      expect(identical(spaceResult, sampleVideos), isTrue);
+    test('empty or whitespace keyword still dedupes and sorts by published', () {
+      final shuffled = [sampleVideos[2], sampleVideos[0], sampleVideos[1], sampleVideos[0]];
+      for (final keyword in ['', '   \t\n ']) {
+        final result = service.filterVideos(shuffled, keyword);
+        expect(result.map((v) => v.videoId), [
+          'xyzXYZ98765',
+          'abcDEF12345',
+          'midMID55555',
+        ]);
+      }
     });
 
     test('matches title case-insensitively and preserves order', () {
@@ -315,7 +331,7 @@ void main() {
         ),
       ];
 
-      expect(identical(service.filterVideos(videos, ''), videos), isTrue);
+      expect(service.filterVideos(videos, '').map((v) => v.videoId), ['v1']);
       expect(service.filterVideos(videos, 'rust'), hasLength(1));
       expect(mockApi.mergeAndFilterCalls, 0);
       expect(mockApi.feedUrlForChannelCalls, 0);

@@ -228,7 +228,7 @@ void _dartFilterTests() {
       () async {
         final videos = await container.read(videoListProvider.future);
 
-        expect(videos.map((v) => v.videoId), ['v2', 'v1', 'v3']);
+        expect(videos.map((v) => v.videoId), ['v3', 'v2', 'v1']);
         expect(mockApi.feedUrlForChannelCalls, 0);
         expect(mockApi.fetchVideosCalls, 1);
         expect(mockApi.mergeAndFilterCalls, 0);
