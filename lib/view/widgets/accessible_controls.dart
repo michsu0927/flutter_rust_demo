@@ -135,13 +135,12 @@ class SemanticActionTile extends StatelessWidget {
     final isInteractive = enabled && onTap != null;
     final trimmedActionLabel = actionLabel?.trim();
     if (!isInteractive || trimmedActionLabel == null) {
-      return tile;
+      return MergeSemantics(child: tile);
     }
 
     return MergeSemantics(
       child: Semantics(
         button: true,
-        enabled: true,
         label: trimmedActionLabel,
         child: tile,
       ),
