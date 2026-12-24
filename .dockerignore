@@ -8,3 +8,8 @@ rust/target/
 .idea/
 *.iml
 android/local.properties
+**/flutter/ephemeral/
+android/.gradle/
+android/gradlew
+android/gradlew.bat
+android/gradle/wrapper/gradle-wrapper.jar

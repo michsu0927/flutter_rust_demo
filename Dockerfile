@@ -71,10 +71,33 @@ RUN flutter config --no-analytics --android-sdk "${ANDROID_HOME}" \
     && flutter precache --android \
     && chown -R builder:builder /opt/flutter /opt/android-sdk /opt/rustup /opt/cargo /home/builder
 
-WORKDIR /app
-COPY --chown=builder:builder . /app
+# Pre-create named-volume mount points owned by builder so fresh Docker volumes
+# inherit builder:builder ownership instead of root:root.
+ENV GRADLE_USER_HOME=/home/builder/.gradle
+RUN mkdir -p "${GRADLE_USER_HOME}" "${PUB_CACHE}" "${CARGO_HOME}/registry" "${CARGO_HOME}/git" /dist \
+    && chown -R builder:builder "${GRADLE_USER_HOME}" "${PUB_CACHE}" "${CARGO_HOME}/registry" "${CARGO_HOME}/git" /dist
+
 COPY docker/build-apk.sh /usr/local/bin/build-apk
-RUN chmod +x /usr/local/bin/build-apk && mkdir -p /dist && chown builder:builder /dist
+RUN sed -i 's/\r$//' /usr/local/bin/build-apk && chmod +x /usr/local/bin/build-apk
 
 USER builder
+
+# Disable Flutter analytics and configure android-sdk for the builder user
+# (line 70 ran as root, whose config lives under /root).
+RUN flutter --disable-analytics \
+    && flutter config --no-analytics --android-sdk "${ANDROID_HOME}"
+
+# Pre-download the pinned Gradle distribution into GRADLE_USER_HOME so both the
+# image and fresh gradle-cache volumes inherit builder ownership and Gradle 9.5.0.
+# Uses Flutter's precached wrapper (android/gradlew is gitignored on fresh clones)
+# and copies only gradle-wrapper.properties for optimal Docker layer caching.
+COPY --chown=builder:builder android/gradle/wrapper/gradle-wrapper.properties /tmp/gradle-prewarm/gradle/wrapper/gradle-wrapper.properties
+RUN cp /opt/flutter/bin/cache/artifacts/gradle_wrapper/gradlew /tmp/gradle-prewarm/gradlew \
+    && cp /opt/flutter/bin/cache/artifacts/gradle_wrapper/gradle/wrapper/gradle-wrapper.jar /tmp/gradle-prewarm/gradle/wrapper/gradle-wrapper.jar \
+    && chmod +x /tmp/gradle-prewarm/gradlew \
+    && /tmp/gradle-prewarm/gradlew -p /tmp/gradle-prewarm --no-daemon --version \
+    && rm -rf /tmp/gradle-prewarm
+
+WORKDIR /app
+COPY --chown=builder:builder . /app
 ENTRYPOINT ["/usr/local/bin/build-apk"]
