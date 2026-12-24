@@ -7,6 +7,7 @@
 //!   當 playlist_id 用，見 [`feed_url_for_channel`]。
 
 use std::collections::HashSet;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use quick_xml::events::Event;
@@ -36,17 +37,23 @@ pub fn feed_url_for_channel(channel_id: String, long_only: bool) -> String {
     let id = channel_id.trim();
     if long_only {
         if let Some(rest) = id.strip_prefix("UC") {
-            return format!("https://www.youtube.com/feeds/videos.xml?playlist_id=UULF{rest}");
+            return format!(
+                "https://www.youtube.com/feeds/videos.xml?playlist_id=UULF{}",
+                percent_encode(rest)
+            );
         }
     }
-    format!("https://www.youtube.com/feeds/videos.xml?channel_id={id}")
+    format!(
+        "https://www.youtube.com/feeds/videos.xml?channel_id={}",
+        percent_encode(id)
+    )
 }
 
 /// 由 playlist ID 組 feed URL（回傳清單順序前 15 支）。
 pub fn feed_url_for_playlist(playlist_id: String) -> String {
     format!(
         "https://www.youtube.com/feeds/videos.xml?playlist_id={}",
-        playlist_id.trim()
+        percent_encode(playlist_id.trim())
     )
 }
 
@@ -284,16 +291,12 @@ fn resolve_youtube_redirect(current: &url::Url, location: &str) -> Result<url::U
     validate_youtube_origin(next.as_str())
 }
 
-fn build_feed_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(15))
-        .redirects(0)
-        .user_agent("flutter_rust_demo/0.1 (YouTube Atom feed reader)")
-        .build()
-}
-
 fn fetch_feed_with_agent(agent: &ureq::Agent, url: &str) -> Result<Vec<Video>, String> {
-    let resp = agent.get(url).call().map_err(|e| format!("{e}"))?;
+    let resp = agent
+        .get(url)
+        .set("User-Agent", FEED_USER_AGENT)
+        .call()
+        .map_err(|e| format!("{e}"))?;
     let status = resp.status();
     if (300..400).contains(&status) {
         return Err(format!("拒絕 HTTP 重導向回應（狀態碼 {status}）"));
@@ -314,7 +317,7 @@ pub fn fetch_videos(feed_urls: Vec<String>, keyword: String) -> Result<Vec<Video
         return Ok(Vec::new());
     }
 
-    let agent = build_feed_agent();
+    let agent = shared_agent();
 
     let mut all = Vec::new();
     let mut errors = Vec::new();
@@ -326,7 +329,7 @@ pub fn fetch_videos(feed_urls: Vec<String>, keyword: String) -> Result<Vec<Video
                 continue;
             }
         };
-        match fetch_feed_with_agent(&agent, validated.as_str()) {
+        match fetch_feed_with_agent(agent, validated.as_str()) {
             Ok(mut videos) => all.append(&mut videos),
             Err(e) => errors.push(format!("{url}: {e}")),
         }
@@ -352,9 +355,22 @@ pub struct ChannelCandidate {
     pub subscriber_text: String,
 }
 
+const FEED_USER_AGENT: &str = "flutter_rust_demo/0.1 (YouTube Atom feed reader)";
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
     AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MAX_CHANNEL_CANDIDATES: usize = 10;
+
+/// 全行程共用的 HTTP client，讓 keep-alive 連線池與 TLS session 在多次請求間復用。
+/// 停用自動重導向（`.redirects(0)`），由呼叫端明確驗證重導向目標。
+fn shared_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(15))
+            .redirects(0)
+            .build()
+    })
+}
 
 /// 用頻道名稱或 `@handle` 搜尋頻道（不需要 Google API / API key）。
 ///
@@ -371,12 +387,12 @@ pub fn search_channels(query: String) -> Result<Vec<ChannelCandidate>, String> {
         return Ok(Vec::new());
     }
 
-    let agent = build_search_agent();
+    let agent = shared_agent();
 
     if let Some(handle) = query.strip_prefix('@') {
         let handle = handle.trim().trim_end_matches('/');
         if !handle.is_empty() {
-            if let Ok(candidate) = fetch_handle_candidate(&agent, handle) {
+            if let Ok(candidate) = fetch_handle_candidate(agent, handle) {
                 return Ok(vec![candidate]);
             }
             // handle 解析失敗就退回搜尋，讓使用者從候選清單挑。
@@ -387,16 +403,8 @@ pub fn search_channels(query: String) -> Result<Vec<ChannelCandidate>, String> {
         "https://www.youtube.com/results?search_query={}&sp=EgIQAg%3D%3D",
         percent_encode(query)
     );
-    let html = fetch_html(&agent, &url)?;
+    let html = fetch_html(agent, &url)?;
     Ok(parse_search_results(&html))
-}
-
-fn build_search_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(15))
-        .redirects(0)
-        .user_agent(BROWSER_USER_AGENT)
-        .build()
 }
 
 fn fetch_html(agent: &ureq::Agent, url: &str) -> Result<String, String> {
@@ -408,17 +416,20 @@ fn fetch_html_inner(agent: &ureq::Agent, mut current: url::Url) -> Result<String
     for hop in 0..=MAX_HTML_REDIRECTS {
         let resp = agent
             .get(current.as_str())
+            .set("User-Agent", BROWSER_USER_AGENT)
             .set("Accept-Language", "zh-TW,zh;q=0.9,en;q=0.8")
             .call()
             .map_err(|e| format!("抓取 YouTube 頁面失敗：{e}"))?;
         let status = resp.status();
         if (300..400).contains(&status) {
             if hop == MAX_HTML_REDIRECTS {
-                return Err(format!("YouTube 頁面重導向次數超過上限（{MAX_HTML_REDIRECTS}）"));
+                return Err(format!(
+                    "YouTube 頁面重導向次數超過上限（{MAX_HTML_REDIRECTS}）"
+                ));
             }
-            let location = resp
-                .header("location")
-                .ok_or_else(|| format!("YouTube 重導向回應缺少 Location 標頭（狀態碼 {status}）"))?;
+            let location = resp.header("location").ok_or_else(|| {
+                format!("YouTube 重導向回應缺少 Location 標頭（狀態碼 {status}）")
+            })?;
             current = resolve_youtube_redirect(&current, location)?;
             continue;
         }
@@ -429,7 +440,9 @@ fn fetch_html_inner(agent: &ureq::Agent, mut current: url::Url) -> Result<String
             .into_string()
             .map_err(|e| format!("讀取 YouTube 回應失敗：{e}"));
     }
-    Err(format!("YouTube 頁面重導向次數超過上限（{MAX_HTML_REDIRECTS}）"))
+    Err(format!(
+        "YouTube 頁面重導向次數超過上限（{MAX_HTML_REDIRECTS}）"
+    ))
 }
 
 fn fetch_handle_candidate(
@@ -512,7 +525,7 @@ fn collect_channel_renderers(
 
 fn parse_channel_renderer(renderer: &serde_json::Value) -> Option<ChannelCandidate> {
     let channel_id = renderer.get("channelId")?.as_str()?.trim().to_string();
-    if channel_id.is_empty() {
+    if !is_valid_channel_id(&channel_id) {
         return None;
     }
     let title = text_of(renderer.get("title")).unwrap_or_default();
@@ -580,6 +593,16 @@ fn extract_channel_id_from_handle_page(html: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// 檢查字串是否為合法的 YouTube channel ID（`UC` + 22 個 ASCII 字母/數字/`-`/`_`）。
+fn is_valid_channel_id(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 24
+        && bytes.starts_with(b"UC")
+        && bytes[2..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
 }
 
 /// 取開頭的 `UC` + 22 個合法字元（共 24 字元）。
@@ -720,6 +743,89 @@ mod tests {
         assert_eq!(
             feed_url_for_playlist("PL123".to_string()),
             "https://www.youtube.com/feeds/videos.xml?playlist_id=PL123"
+        );
+    }
+
+    #[test]
+    fn feed_urls_percent_encode_injected_query_characters() {
+        let injected_channel = "UCaaaaaaaaaaaaaaaaaaaaaa&extra=marker";
+        let injected_playlist = "PL123&extra=marker";
+
+        let url_channel = feed_url_for_channel(injected_channel.to_string(), false);
+        let url_channel_long = feed_url_for_channel(injected_channel.to_string(), true);
+        let url_playlist = feed_url_for_playlist(injected_playlist.to_string());
+
+        assert!(!url_channel.contains("&extra=marker"));
+        assert!(!url_channel_long.contains("&extra=marker"));
+        assert!(!url_playlist.contains("&extra=marker"));
+        assert_eq!(
+            url_channel,
+            "https://www.youtube.com/feeds/videos.xml?channel_id=UCaaaaaaaaaaaaaaaaaaaaaa%26extra%3Dmarker"
+        );
+        assert_eq!(
+            url_channel_long,
+            "https://www.youtube.com/feeds/videos.xml?playlist_id=UULFaaaaaaaaaaaaaaaaaaaaaa%26extra%3Dmarker"
+        );
+        assert_eq!(
+            url_playlist,
+            "https://www.youtube.com/feeds/videos.xml?playlist_id=PL123%26extra%3Dmarker"
+        );
+
+        let tricky = "UCaaaaaaaaaaaaaaaaaaaaaa?a=1#frag with space";
+        for url in [
+            feed_url_for_channel(tricky.to_string(), false),
+            feed_url_for_channel(tricky.to_string(), true),
+            feed_url_for_playlist(tricky.to_string()),
+        ] {
+            let query = url.split_once('?').unwrap().1;
+            assert!(!query.contains('&'));
+            assert!(!query.contains('?'));
+            assert!(!query.contains('#'));
+            assert!(!query.chars().any(char::is_whitespace));
+        }
+    }
+
+    #[test]
+    fn valid_channel_id_checks_exact_format() {
+        assert!(is_valid_channel_id("UCuHHKbwC0TWjeqxbqdO-N_g"));
+        assert!(is_valid_channel_id("UCaaaaaaaaaaaaaaaaaaaaaa"));
+        assert!(!is_valid_channel_id(""));
+        assert!(!is_valid_channel_id("UCaaaaaaaaaaaaaaaaaaaaa")); // 23 chars
+        assert!(!is_valid_channel_id("UCaaaaaaaaaaaaaaaaaaaaaaa")); // 25 chars
+        assert!(!is_valid_channel_id("PLaaaaaaaaaaaaaaaaaaaaaa")); // wrong prefix
+        assert!(!is_valid_channel_id(
+            "UCaaaaaaaaaaaaaaaaaaaaaa&extra=marker"
+        ));
+        assert!(!is_valid_channel_id("UCaaaaaaaaaaaaaaaaaaaaa!"));
+    }
+
+    #[test]
+    fn parse_channel_renderer_rejects_malformed_channel_ids() {
+        let malformed = serde_json::json!({
+            "channelId": "UCaaaaaaaaaaaaaaaaaaaaaa&extra=marker",
+            "title": { "simpleText": "Injected" }
+        });
+        assert!(parse_channel_renderer(&malformed).is_none());
+
+        let too_short = serde_json::json!({
+            "channelId": "UC1234",
+            "title": { "simpleText": "Short" }
+        });
+        assert!(parse_channel_renderer(&too_short).is_none());
+
+        let wrong_prefix = serde_json::json!({
+            "channelId": "PLaaaaaaaaaaaaaaaaaaaaaa",
+            "title": { "simpleText": "Playlist" }
+        });
+        assert!(parse_channel_renderer(&wrong_prefix).is_none());
+
+        let valid = serde_json::json!({
+            "channelId": "UCuHHKbwC0TWjeqxbqdO-N_g",
+            "title": { "simpleText": "PanSci" }
+        });
+        assert_eq!(
+            parse_channel_renderer(&valid).map(|c| c.channel_id),
+            Some("UCuHHKbwC0TWjeqxbqdO-N_g".to_string())
         );
     }
 
@@ -945,9 +1051,8 @@ mod tests {
             }
         });
 
-        let agent = build_feed_agent();
         let url = format!("http://127.0.0.1:{port}/redirect");
-        let res = fetch_feed_with_agent(&agent, &url);
+        let res = fetch_feed_with_agent(shared_agent(), &url);
         let _ = server.join();
 
         assert!(res.is_err(), "302 redirect response must be rejected");
@@ -994,9 +1099,8 @@ mod tests {
         use std::sync::Arc;
         use std::thread;
 
-        let agent = build_search_agent();
         assert!(
-            fetch_html(&agent, "http://127.0.0.1:1/test").is_err(),
+            fetch_html(shared_agent(), "http://127.0.0.1:1/test").is_err(),
             "fetch_html must reject non-YouTube/HTTP initial URLs"
         );
 
@@ -1024,7 +1128,7 @@ mod tests {
         });
 
         let initial = url::Url::parse(&format!("http://127.0.0.1:{port}/redirect")).unwrap();
-        let res = fetch_html_inner(&agent, initial);
+        let res = fetch_html_inner(shared_agent(), initial);
         let _ = server.join();
 
         assert!(
@@ -1036,5 +1140,165 @@ mod tests {
             0,
             "disallowed redirect target must not be requested"
         );
+    }
+
+    type HeaderList = Vec<(String, String)>;
+
+    struct KeepAliveTestServer {
+        url: String,
+        accepted_connections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        request_headers: std::sync::Arc<std::sync::Mutex<Vec<HeaderList>>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl KeepAliveTestServer {
+        fn start(body: &'static str, content_type: &'static str, expected_requests: usize) -> Self {
+            use std::io::{BufRead, BufReader, Write};
+            use std::net::TcpListener;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::{Arc, Mutex};
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let addr = listener.local_addr().expect("local addr");
+            let accepted_connections = Arc::new(AtomicUsize::new(0));
+            let request_headers = Arc::new(Mutex::new(Vec::new()));
+
+            let connections_clone = Arc::clone(&accepted_connections);
+            let headers_clone = Arc::clone(&request_headers);
+
+            let handle = std::thread::spawn(move || {
+                let mut served = 0;
+                while served < expected_requests {
+                    let (stream, _) = match listener.accept() {
+                        Ok(pair) => pair,
+                        Err(_) => break,
+                    };
+                    connections_clone.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut writer = stream.try_clone().expect("clone stream");
+                    let mut reader = BufReader::new(stream);
+
+                    while served < expected_requests {
+                        let mut request_line = String::new();
+                        match reader.read_line(&mut request_line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+
+                        let mut headers = Vec::new();
+                        loop {
+                            let mut line = String::new();
+                            match reader.read_line(&mut line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                                    if trimmed.is_empty() {
+                                        break;
+                                    }
+                                    if let Some((name, value)) = trimmed.split_once(':') {
+                                        headers.push((
+                                            name.trim().to_ascii_lowercase(),
+                                            value.trim().to_string(),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+
+                        headers_clone.lock().unwrap().push(headers);
+
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                            body.len()
+                        );
+                        writer
+                            .write_all(response.as_bytes())
+                            .expect("write response");
+                        writer.flush().expect("flush response");
+                        served += 1;
+                    }
+                }
+            });
+
+            Self {
+                url: format!("http://{addr}/test"),
+                accepted_connections,
+                request_headers,
+                handle: Some(handle),
+            }
+        }
+
+        fn join(mut self) -> (usize, Vec<HeaderList>) {
+            if let Some(handle) = self.handle.take() {
+                handle.join().expect("server thread finished cleanly");
+            }
+            let connections = self
+                .accepted_connections
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let headers = self.request_headers.lock().unwrap().clone();
+            (connections, headers)
+        }
+    }
+
+    #[test]
+    fn fetch_videos_reuses_keep_alive_connection_across_calls() {
+        let server = KeepAliveTestServer::start(SAMPLE, "application/atom+xml", 2);
+
+        // Call the post-validation transport helper directly because `fetch_videos`
+        // enforces the strict https://www.youtube.com allowlist and rejects loopback URLs.
+        let first = fetch_feed_with_agent(shared_agent(), &server.url).expect("first fetch");
+        let second = fetch_feed_with_agent(shared_agent(), &server.url).expect("second fetch");
+        assert_eq!(first.len(), 2);
+        assert_eq!(second.len(), 2);
+
+        let (connections, headers) = server.join();
+        assert_eq!(
+            connections, 1,
+            "consecutive fetch_videos calls should reuse a single pooled TCP connection"
+        );
+        assert_eq!(headers.len(), 2);
+        for req_headers in &headers {
+            let user_agents: Vec<&str> = req_headers
+                .iter()
+                .filter(|(k, _)| k == "user-agent")
+                .map(|(_, v)| v.as_str())
+                .collect();
+            assert_eq!(user_agents, vec![FEED_USER_AGENT]);
+        }
+    }
+
+    #[test]
+    fn fetch_html_reuses_shared_agent_and_sets_browser_headers() {
+        let server = KeepAliveTestServer::start(SEARCH_HTML, "text/html; charset=utf-8", 2);
+        let url = url::Url::parse(&server.url).expect("parse loopback url");
+
+        // Call the post-validation transport helper directly because `fetch_html`
+        // enforces the strict https://www.youtube.com allowlist and rejects loopback URLs.
+        let first = fetch_html_inner(shared_agent(), url.clone()).expect("first html fetch");
+        let second = fetch_html_inner(shared_agent(), url).expect("second html fetch");
+        assert_eq!(first, SEARCH_HTML);
+        assert_eq!(second, SEARCH_HTML);
+
+        let (connections, headers) = server.join();
+        assert_eq!(
+            connections, 1,
+            "consecutive fetch_html calls should reuse a single pooled TCP connection"
+        );
+        assert_eq!(headers.len(), 2);
+        for req_headers in &headers {
+            let user_agents: Vec<&str> = req_headers
+                .iter()
+                .filter(|(k, _)| k == "user-agent")
+                .map(|(_, v)| v.as_str())
+                .collect();
+            assert_eq!(user_agents, vec![BROWSER_USER_AGENT]);
+
+            let accept_langs: Vec<&str> = req_headers
+                .iter()
+                .filter(|(k, _)| k == "accept-language")
+                .map(|(_, v)| v.as_str())
+                .collect();
+            assert_eq!(accept_langs, vec!["zh-TW,zh;q=0.9,en;q=0.8"]);
+        }
     }
 }
