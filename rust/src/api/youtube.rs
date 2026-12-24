@@ -7,6 +7,7 @@
 //!   當 playlist_id 用，見 [`feed_url_for_channel`]。
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -310,37 +311,98 @@ fn fetch_feed_with_agent(agent: &ureq::Agent, url: &str) -> Result<Vec<Video>, S
     parse_feed(xml)
 }
 
+const MAX_CONCURRENT_FEED_FETCHES: usize = 8;
+
+/// 平行抓取已驗證的 feed URL（上限 MAX_CONCURRENT_FEED_FETCHES 個 worker），
+/// 結果依輸入順序回傳。驗證由呼叫端（fetch_videos）先完成。
+fn fetch_feeds_parallel(
+    agent: &ureq::Agent,
+    feed_urls: &[String],
+) -> Vec<Result<Vec<Video>, String>> {
+    let fetch_one = |url: &String| {
+        fetch_feed_with_agent(agent, url).map_err(|e| format!("{url}: {e}"))
+    };
+    if feed_urls.len() <= 1 {
+        return feed_urls.iter().map(fetch_one).collect();
+    }
+    let next_index = AtomicUsize::new(0);
+    let worker_count = feed_urls.len().min(MAX_CONCURRENT_FEED_FETCHES);
+    let mut ordered: Vec<Option<Result<Vec<Video>, String>>> =
+        (0..feed_urls.len()).map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..worker_count)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next_index.fetch_add(1, Ordering::Relaxed);
+                        let Some(url) = feed_urls.get(idx) else { break };
+                        local.push((idx, fetch_one(url)));
+                    }
+                    local
+                })
+            })
+            .collect();
+        for handle in handles {
+            match handle.join() {
+                Ok(results) => {
+                    for (idx, result) in results {
+                        ordered[idx] = Some(result);
+                    }
+                }
+                Err(_) => {
+                    for slot in ordered.iter_mut().filter(|slot| slot.is_none()) {
+                        *slot = Some(Err("feed fetch worker panicked".to_string()));
+                    }
+                }
+            }
+        }
+    });
+    ordered
+        .into_iter()
+        .map(|slot| slot.unwrap_or_else(|| Err("feed URL was not processed".to_string())))
+        .collect()
+}
+
 /// 抓取多個 feed URL、合併並過濾。單一 feed 失敗不影響其他 feed；
 /// 全部失敗時才回傳錯誤（附各 feed 的失敗原因）。
 pub fn fetch_videos(feed_urls: Vec<String>, keyword: String) -> Result<Vec<Video>, String> {
+    fetch_videos_impl(feed_urls, keyword, true)
+}
+
+fn fetch_videos_impl(
+    feed_urls: Vec<String>,
+    keyword: String,
+    validate_urls: bool,
+) -> Result<Vec<Video>, String> {
     if feed_urls.is_empty() {
         return Ok(Vec::new());
     }
-
     let agent = shared_agent();
-
-    let mut all = Vec::new();
     let mut errors = Vec::new();
+    let mut validated_urls = Vec::new();
     for url in &feed_urls {
-        let validated = match validate_youtube_feed_url(url) {
-            Ok(parsed) => parsed,
-            Err(e) => {
-                errors.push(format!("{url}: {e}"));
-                continue;
+        if validate_urls {
+            match validate_youtube_feed_url(url) {
+                Ok(parsed) => validated_urls.push(parsed.to_string()),
+                Err(e) => errors.push(format!("{url}: {e}")),
             }
-        };
-        match fetch_feed_with_agent(agent, validated.as_str()) {
-            Ok(mut videos) => all.append(&mut videos),
-            Err(e) => errors.push(format!("{url}: {e}")),
+        } else {
+            validated_urls.push(url.clone());
         }
     }
-
+    let mut all = Vec::new();
+    for result in fetch_feeds_parallel(agent, &validated_urls) {
+        match result {
+            Ok(mut videos) => all.append(&mut videos),
+            Err(e) => errors.push(e),
+        }
+    }
     if all.is_empty() && !errors.is_empty() {
         return Err(format!("所有 feed 都抓取失敗：\n{}", errors.join("\n")));
     }
     Ok(merge_and_filter(all, keyword))
 }
-
 
 /// 頻道搜尋候選（新增訂閱時讓使用者挑選）。
 #[derive(Debug, Clone, PartialEq)]
@@ -1093,6 +1155,136 @@ mod tests {
         assert_eq!(fetch_videos(vec![], String::new()).unwrap().len(), 0);
     }
 
+    fn feed_xml(video_id: &str, title: &str, published: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/" xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <yt:videoId>{video_id}</yt:videoId>
+    <yt:channelId>UC_test_channel_00000001</yt:channelId>
+    <title>{title}</title>
+    <author><name>Test Channel</name></author>
+    <published>{published}</published>
+    <media:group>
+      <media:description>desc {video_id}</media:description>
+    </media:group>
+  </entry>
+</feed>"#
+        )
+    }
+
+    struct MockHttpServer {
+        base_url: String,
+        max_in_flight: std::sync::Arc<AtomicUsize>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockHttpServer {
+        fn start<F>(expected_requests: usize, responder: F) -> Self
+        where
+            F: Fn(&str) -> (u16, String, Duration) + Send + Sync + 'static,
+        {
+            use std::io::{BufRead, BufReader, Write};
+            use std::net::TcpListener;
+            use std::sync::Arc;
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test server");
+            let addr = listener.local_addr().expect("local addr");
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let max_in_flight = Arc::new(AtomicUsize::new(0));
+            let max_in_flight_bg = Arc::clone(&max_in_flight);
+            let responder = Arc::new(responder);
+
+            let handle = std::thread::spawn(move || {
+                let mut workers = Vec::with_capacity(expected_requests);
+                for _ in 0..expected_requests {
+                    let (mut stream, _) = listener.accept().expect("accept connection");
+                    let in_flight = Arc::clone(&in_flight);
+                    let max_in_flight = Arc::clone(&max_in_flight_bg);
+                    let responder = Arc::clone(&responder);
+
+                    workers.push(std::thread::spawn(move || {
+                        let mut request_line = String::new();
+                        {
+                            let mut reader = BufReader::new(&mut stream);
+                            let _ = reader.read_line(&mut request_line);
+                            // Drain remaining HTTP request headers.
+                            let mut line = String::new();
+                            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                                if line == "\r\n" || line == "\n" {
+                                    break;
+                                }
+                                line.clear();
+                            }
+                        }
+
+                        let path = request_line
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("/")
+                            .to_string();
+
+                        let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_in_flight.fetch_max(current, Ordering::SeqCst);
+
+                        let (status, body, delay) = responder(&path);
+                        if !delay.is_zero() {
+                            std::thread::sleep(delay);
+                        }
+
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+
+                        let reason = match status {
+                            200 => "OK",
+                            404 => "Not Found",
+                            500 => "Internal Server Error",
+                            _ => "Status",
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                    }));
+                }
+
+                for worker in workers {
+                    let _ = worker.join();
+                }
+            });
+
+            Self {
+                base_url: format!("http://{addr}"),
+                max_in_flight,
+                handle: Some(handle),
+            }
+        }
+
+        fn url(&self, path: &str) -> String {
+            format!("{}{path}", self.base_url)
+        }
+
+        fn max_in_flight(&self) -> usize {
+            self.max_in_flight.load(Ordering::SeqCst)
+        }
+
+        fn join(mut self) {
+            if let Some(handle) = self.handle.take() {
+                handle.join().expect("mock server panicked");
+            }
+        }
+    }
+
+    impl Drop for MockHttpServer {
+        fn drop(&mut self) {
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[test]
     #[test]
     fn sanitize_thumbnail_url_allows_youtube_cdns_and_rejects_untrusted() {
         for valid in [
@@ -1458,7 +1650,6 @@ mod tests {
         fn start(body: &'static str, content_type: &'static str, expected_requests: usize) -> Self {
             use std::io::{BufRead, BufReader, Write};
             use std::net::TcpListener;
-            use std::sync::atomic::{AtomicUsize, Ordering};
             use std::sync::{Arc, Mutex};
 
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
@@ -1535,9 +1726,7 @@ mod tests {
             if let Some(handle) = self.handle.take() {
                 handle.join().expect("server thread finished cleanly");
             }
-            let connections = self
-                .accepted_connections
-                .load(std::sync::atomic::Ordering::SeqCst);
+            let connections = self.accepted_connections.load(Ordering::SeqCst);
             let headers = self.request_headers.lock().unwrap().clone();
             (connections, headers)
         }
@@ -1647,6 +1836,160 @@ mod tests {
         </head></html>"#;
         let candidate = parse_handle_page_candidate(trusted_html, "real").unwrap();
         assert_eq!(candidate.thumbnail_url, "https://yt3.ggpht.com/real.jpg");
+    }
+
+    #[test]
+    fn fetch_videos_single_url_fast_path() {
+        let server = MockHttpServer::start(1, |_path| {
+            (
+                200,
+                feed_xml("single_1", "Single Video", "2026-12-20T10:00:00+00:00"),
+                Duration::ZERO,
+            )
+        });
+
+        let urls = vec![server.url("/feed/0")];
+        let videos = fetch_videos_impl(urls, String::new(), false).expect("single feed ok");
+        assert_eq!(videos.len(), 1);
+        assert_eq!(videos[0].video_id, "single_1");
+        server.join();
+    }
+
+    #[test]
+    fn fetch_videos_runs_in_parallel() {
+        let feed_count = 6usize;
+        let per_feed_delay = Duration::from_millis(120);
+        let server = MockHttpServer::start(feed_count, move |path| {
+            let idx: usize = path
+                .rsplit('/')
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let xml = feed_xml(
+                &format!("vid_{idx}"),
+                &format!("Title {idx}"),
+                &format!("2026-12-20T10:00:{idx:02}+00:00"),
+            );
+            (200, xml, per_feed_delay)
+        });
+
+        let urls: Vec<String> = (0..feed_count)
+            .map(|i| server.url(&format!("/feed/{i}")))
+            .collect();
+
+        let started = std::time::Instant::now();
+        let videos = fetch_videos_impl(urls, String::new(), false).expect("parallel fetch ok");
+        let elapsed = started.elapsed();
+
+        assert_eq!(videos.len(), feed_count);
+        // Sorted by published descending: vid_5 is newest.
+        assert_eq!(videos[0].video_id, "vid_5");
+        assert_eq!(videos[feed_count - 1].video_id, "vid_0");
+        assert!(
+            server.max_in_flight() >= 2,
+            "expected concurrent requests, got max_in_flight={}",
+            server.max_in_flight()
+        );
+        // Sequential would take at least 6 * 120ms = 720ms.
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "expected parallel speedup (<500ms), elapsed={elapsed:?}"
+        );
+        server.join();
+    }
+
+    #[test]
+    fn fetch_videos_tolerates_partial_failures() {
+        let server = MockHttpServer::start(4, |path| match path {
+            "/ok-1" => (
+                200,
+                feed_xml("ok_1", "Alpha Video", "2026-12-20T10:00:01+00:00"),
+                Duration::from_millis(20),
+            ),
+            "/http-500" => (500, "internal error".to_string(), Duration::ZERO),
+            "/bad-xml" => (200, "<feed><entry></feed>".to_string(), Duration::ZERO),
+            "/ok-2" => (
+                200,
+                feed_xml("ok_2", "Beta Video", "2026-12-20T10:00:02+00:00"),
+                Duration::from_millis(20),
+            ),
+            _ => (404, "not found".to_string(), Duration::ZERO),
+        });
+
+        let urls = vec![
+            server.url("/ok-1"),
+            server.url("/http-500"),
+            server.url("/bad-xml"),
+            server.url("/ok-2"),
+        ];
+        let videos = fetch_videos_impl(urls, String::new(), false).expect("partial failure should succeed");
+        let ids: Vec<&str> = videos.iter().map(|v| v.video_id.as_str()).collect();
+        assert_eq!(ids, vec!["ok_2", "ok_1"]);
+        server.join();
+    }
+
+    #[test]
+    fn fetch_videos_preserves_error_order_when_all_fail() {
+        let server = MockHttpServer::start(3, |path| match path {
+            // Make earlier URLs finish later to ensure ordering is by input index, not completion time.
+            "/fail-0" => (500, "err0".to_string(), Duration::from_millis(120)),
+            "/fail-1" => (
+                200,
+                "<feed><entry></feed>".to_string(),
+                Duration::from_millis(60),
+            ),
+            "/fail-2" => (404, "err2".to_string(), Duration::ZERO),
+            _ => (404, "unexpected".to_string(), Duration::ZERO),
+        });
+
+        let urls = vec![
+            server.url("/fail-0"),
+            server.url("/fail-1"),
+            server.url("/fail-2"),
+        ];
+        let err = fetch_videos_impl(urls.clone(), String::new(), false).expect_err("all failures should error");
+        assert!(
+            err.starts_with("所有 feed 都抓取失敗：\n"),
+            "unexpected error prefix: {err}"
+        );
+
+        let lines: Vec<&str> = err.lines().skip(1).collect();
+        assert_eq!(lines.len(), 3, "expected 3 error lines: {err}");
+        assert!(lines[0].starts_with(&format!("{}: ", urls[0])), "line 0: {}", lines[0]);
+        assert!(lines[1].starts_with(&format!("{}: ", urls[1])), "line 1: {}", lines[1]);
+        assert!(lines[2].starts_with(&format!("{}: ", urls[2])), "line 2: {}", lines[2]);
+        server.join();
+    }
+
+    #[test]
+    fn fetch_videos_caps_concurrency_above_limit() {
+        let feed_count = MAX_CONCURRENT_FEED_FETCHES + 4;
+        let server = MockHttpServer::start(feed_count, |path| {
+            let idx: usize = path
+                .rsplit('/')
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let xml = feed_xml(
+                &format!("cap_{idx}"),
+                &format!("Capped {idx}"),
+                &format!("2026-12-20T10:00:{idx:02}+00:00"),
+            );
+            (200, xml, Duration::from_millis(80))
+        });
+
+        let urls: Vec<String> = (0..feed_count)
+            .map(|i| server.url(&format!("/feed/{i}")))
+            .collect();
+
+        let videos = fetch_videos_impl(urls, String::new(), false).expect("bounded concurrency fetch ok");
+        assert_eq!(videos.len(), feed_count);
+        let peak = server.max_in_flight();
+        assert!(
+            (2..=MAX_CONCURRENT_FEED_FETCHES).contains(&peak),
+            "expected 2 <= max_in_flight <= {MAX_CONCURRENT_FEED_FETCHES}, got {peak}"
+        );
+        server.join();
     }
 
     #[test]
