@@ -93,7 +93,7 @@ pub fn parse_feed(xml: String) -> Result<Vec<Video>, String> {
                     "thumbnail" => {
                         if let Some(v) = current.as_mut() {
                             if let Some(url) = attr(&e, b"url") {
-                                v.thumbnail_url = url;
+                                v.thumbnail_url = sanitize_thumbnail_url(&url);
                             }
                         }
                     }
@@ -120,7 +120,7 @@ pub fn parse_feed(xml: String) -> Result<Vec<Video>, String> {
                     match name.as_str() {
                         "thumbnail" => {
                             if let Some(url) = attr(&e, b"url") {
-                                v.thumbnail_url = url;
+                                v.thumbnail_url = sanitize_thumbnail_url(&url);
                             }
                         }
                         "statistics" => {
@@ -451,15 +451,21 @@ fn fetch_handle_candidate(
 ) -> Result<ChannelCandidate, String> {
     let url = format!("https://www.youtube.com/@{}", percent_encode(handle));
     let html = fetch_html(agent, &url)?;
-    let channel_id = extract_channel_id_from_handle_page(&html)
+    parse_handle_page_candidate(&html, handle)
+}
+
+fn parse_handle_page_candidate(html: &str, handle: &str) -> Result<ChannelCandidate, String> {
+    let channel_id = extract_channel_id_from_handle_page(html)
         .ok_or_else(|| format!("無法從 @{handle} 頻道頁解析 channel ID"))?;
     Ok(ChannelCandidate {
         channel_id,
-        title: extract_meta_content(&html, "og:title")
+        title: extract_meta_content(html, "og:title")
             .unwrap_or_else(|| format!("@{handle}")),
         handle: format!("@{handle}"),
-        description: extract_meta_content(&html, "og:description").unwrap_or_default(),
-        thumbnail_url: extract_meta_content(&html, "og:image").unwrap_or_default(),
+        description: extract_meta_content(html, "og:description").unwrap_or_default(),
+        thumbnail_url: extract_meta_content(html, "og:image")
+            .map(|url| sanitize_thumbnail_url(&url))
+            .unwrap_or_default(),
         subscriber_text: String::new(),
     })
 }
@@ -540,13 +546,7 @@ fn parse_channel_renderer(renderer: &serde_json::Value) -> Option<ChannelCandida
         .and_then(|thumbs| thumbs.last())
         .and_then(|t| t.get("url"))
         .and_then(|v| v.as_str())
-        .map(|url| {
-            if let Some(rest) = url.strip_prefix("//") {
-                format!("https://{rest}")
-            } else {
-                url.to_string()
-            }
-        })
+        .map(sanitize_thumbnail_url)
         .unwrap_or_default();
     Some(ChannelCandidate {
         channel_id,
@@ -626,21 +626,194 @@ fn take_channel_id(s: &str) -> Option<String> {
     }
 }
 
+const TRUSTED_THUMBNAIL_HOST_SUFFIXES: [&str; 3] =
+    [".ytimg.com", ".ggpht.com", ".googleusercontent.com"];
+
+/// 驗證並正規化縮圖 URL：
+/// - 將 protocol-relative `//...` 轉成 `https://...`
+/// - 只允許 `https://` scheme，拒絕 userinfo (`@`)、反斜線、控制字元與非 443 port
+/// - 只允許 YouTube 圖片 CDN 網域（`.ytimg.com` / `.ggpht.com` / `.googleusercontent.com`）
+///
+/// 不合法時回傳空字串，避免前端自動發起未驗證的網路請求。
+fn sanitize_thumbnail_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7F)
+    {
+        return String::new();
+    }
+
+    let normalized = if let Some(rest) = trimmed.strip_prefix("//") {
+        format!("https://{rest}")
+    } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        format!("https://{}", &trimmed[8..])
+    } else {
+        return String::new();
+    };
+
+    let after_scheme = &normalized["https://".len()..];
+    let auth_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..auth_end];
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return String::new();
+    }
+
+    let host_part = match authority.split_once(':') {
+        Some((host, "443")) => host,
+        Some(_) => return String::new(),
+        None => authority,
+    };
+
+    let host = host_part.to_ascii_lowercase();
+    if is_trusted_thumbnail_host(&host) {
+        normalized
+    } else {
+        String::new()
+    }
+}
+
+fn is_trusted_thumbnail_host(host: &str) -> bool {
+    if !TRUSTED_THUMBNAIL_HOST_SUFFIXES
+        .iter()
+        .any(|suffix| host.ends_with(suffix))
+    {
+        return false;
+    }
+    let mut label_count = 0usize;
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return false;
+        }
+        label_count += 1;
+    }
+    label_count >= 3
+}
+
 fn extract_meta_content(html: &str, property: &str) -> Option<String> {
-    let marker = format!("property=\"{property}\"");
-    let pos = html.find(&marker)?;
-    let rest = &html[pos..];
-    let content_start = rest.find("content=\"")? + "content=\"".len();
-    let rest = &rest[content_start..];
-    let end = rest.find('"')?;
-    let raw = &rest[..end];
-    Some(
-        raw.replace("&amp;", "&")
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">"),
-    )
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    while i + 5 < bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i + 1..i + 5].eq_ignore_ascii_case(b"meta")
+            && bytes[i + 5].is_ascii_whitespace()
+        {
+            let tag_start = i + 5;
+            let mut j = tag_start;
+            let mut quote: Option<u8> = None;
+            let mut tag_end = None;
+            while j < bytes.len() {
+                let b = bytes[j];
+                match quote {
+                    Some(q) if b == q => quote = None,
+                    Some(_) => {}
+                    None if b == b'"' || b == b'\'' => quote = Some(b),
+                    None if b == b'>' => {
+                        tag_end = Some(j);
+                        break;
+                    }
+                    None => {}
+                }
+                j += 1;
+            }
+            let Some(end) = tag_end else {
+                break;
+            };
+            if let Some(content) = extract_meta_tag_content(&html[tag_start..end], property) {
+                return Some(unescape_html_attr(content));
+            }
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn extract_meta_tag_content<'a>(tag_attrs: &'a str, target_property: &str) -> Option<&'a str> {
+    let bytes = tag_attrs.as_bytes();
+    let mut i = 0;
+    let mut matched_property = false;
+    let mut content: Option<&'a str> = None;
+
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let name = &tag_attrs[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let value = if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                let val = &tag_attrs[val_start..i];
+                if i < bytes.len() {
+                    i += 1;
+                }
+                Some(val)
+            } else {
+                let val_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+                    i += 1;
+                }
+                Some(&tag_attrs[val_start..i])
+            }
+        } else {
+            None
+        };
+
+        if let Some(val) = value {
+            if name.eq_ignore_ascii_case("property") && val == target_property {
+                matched_property = true;
+            } else if name.eq_ignore_ascii_case("content") {
+                content = Some(val);
+            }
+        }
+    }
+
+    if matched_property {
+        content
+    } else {
+        None
+    }
+}
+
+fn unescape_html_attr(raw: &str) -> String {
+    raw.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
 }
 
 fn percent_encode(s: &str) -> String {
@@ -918,6 +1091,49 @@ mod tests {
     #[test]
     fn fetch_with_no_urls_is_empty() {
         assert_eq!(fetch_videos(vec![], String::new()).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn sanitize_thumbnail_url_allows_youtube_cdns_and_rejects_untrusted() {
+        for valid in [
+            "https://i.ytimg.com/vi/abcDEF12345/hqdefault.jpg",
+            "https://i1.ytimg.com/vi/abcDEF12345/hqdefault.jpg",
+            "https://i9.ytimg.com/vi/abcDEF12345/hqdefault.jpg",
+            "https://yt3.ggpht.com/ytc/avatar=s176",
+            "https://yt3.googleusercontent.com/ytc/avatar=s176",
+            "https://i.ytimg.com:443/vi/abcDEF12345/hqdefault.jpg",
+        ] {
+            assert_eq!(sanitize_thumbnail_url(valid), valid, "should allow {valid}");
+        }
+        assert_eq!(
+            sanitize_thumbnail_url("//yt3.ggpht.com/large.jpg"),
+            "https://yt3.ggpht.com/large.jpg"
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            "http://127.0.0.1:9999/marker.jpg",
+            "http://i.ytimg.com/vi/abcDEF12345/hqdefault.jpg",
+            "//untrusted.example/marker.jpg",
+            "https://i.ytimg.com@untrusted.example/x.jpg",
+            "https://@i.ytimg.com/x.jpg",
+            "https://untrusted.example/i.ytimg.com/x.jpg",
+            "https://evil-ytimg.com/x.jpg",
+            "https://i.ytimg.com.evil.example/x.jpg",
+            "https://.ytimg.com/x.jpg",
+            "https://ytimg.com/x.jpg",
+            "https://i.ytimg.com:8443/x.jpg",
+            "https://i.ytimg.com\\@evil.example/x.jpg",
+            "file:///etc/passwd",
+            "https:///vi/abc/hqdefault.jpg",
+        ] {
+            assert_eq!(
+                sanitize_thumbnail_url(invalid),
+                "",
+                "should reject {invalid}"
+            );
+        }
     }
 
     #[test]
@@ -1325,6 +1541,112 @@ mod tests {
             let headers = self.request_headers.lock().unwrap().clone();
             (connections, headers)
         }
+    }
+        }
+    }
+
+    #[test]
+    fn parse_feed_sanitizes_thumbnail_urls() {
+        let feed_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/" xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <yt:videoId>vid1</yt:videoId>
+    <yt:channelId>UCuHHKbwC0TWjeqxbqdO-N_g</yt:channelId>
+    <title>Malicious Empty Tag</title>
+    <published>2026-12-18T10:00:00+00:00</published>
+    <media:group>
+      <media:thumbnail url="http://127.0.0.1:9999/marker.jpg"/>
+    </media:group>
+  </entry>
+  <entry>
+    <yt:videoId>vid2</yt:videoId>
+    <yt:channelId>UCuHHKbwC0TWjeqxbqdO-N_g</yt:channelId>
+    <title>Malicious Start Tag</title>
+    <published>2026-12-18T09:00:00+00:00</published>
+    <media:group>
+      <media:thumbnail url="https://i.ytimg.com@untrusted.example/x.jpg"></media:thumbnail>
+    </media:group>
+  </entry>
+  <entry>
+    <yt:videoId>vid3</yt:videoId>
+    <yt:channelId>UCuHHKbwC0TWjeqxbqdO-N_g</yt:channelId>
+    <title>Valid Thumbnail</title>
+    <published>2026-12-18T08:00:00+00:00</published>
+    <media:group>
+      <media:thumbnail url="https://i2.ytimg.com/vi/vid3/hqdefault.jpg"/>
+    </media:group>
+  </entry>
+</feed>"#;
+        let videos = parse_feed(feed_xml.to_string()).unwrap();
+        assert_eq!(videos.len(), 3);
+        assert!(videos[0].thumbnail_url.is_empty());
+        assert!(videos[1].thumbnail_url.is_empty());
+        assert_eq!(
+            videos[2].thumbnail_url,
+            "https://i2.ytimg.com/vi/vid3/hqdefault.jpg"
+        );
+    }
+
+    #[test]
+    fn parse_search_results_sanitizes_thumbnail_urls() {
+        let search_html = r#"<html><head><script>var ytInitialData = {"contents":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[
+          {"channelRenderer":{"channelId":"UCaaaaaaaaaaaaaaaaaaaaaa","title":{"simpleText":"Loopback"},"thumbnail":{"thumbnails":[{"url":"http://127.0.0.1:9999/marker.jpg"}]}}},
+          {"channelRenderer":{"channelId":"UCbbbbbbbbbbbbbbbbbbbbbb","title":{"simpleText":"ProtocolRelativeUntrusted"},"thumbnail":{"thumbnails":[{"url":"//untrusted.example/marker.jpg"}]}}},
+          {"channelRenderer":{"channelId":"UCcccccccccccccccccccccc","title":{"simpleText":"UserinfoSmuggling"},"thumbnail":{"thumbnails":[{"url":"https://i.ytimg.com@untrusted.example/x.jpg"}]}}},
+          {"channelRenderer":{"channelId":"UCdddddddddddddddddddddd","title":{"simpleText":"Valid"},"thumbnail":{"thumbnails":[{"url":"//yt3.googleusercontent.com/real.jpg"}]}}}
+        ]}}]}}};</script></head></html>"#;
+        let candidates = parse_search_results(search_html);
+        assert_eq!(candidates.len(), 4);
+        assert!(candidates[0].thumbnail_url.is_empty());
+        assert!(candidates[1].thumbnail_url.is_empty());
+        assert!(candidates[2].thumbnail_url.is_empty());
+        assert_eq!(
+            candidates[3].thumbnail_url,
+            "https://yt3.googleusercontent.com/real.jpg"
+        );
+    }
+
+    #[test]
+    fn extract_meta_content_stays_within_single_meta_tag() {
+        let html = r#"<meta content="https://yt3.ggpht.com/real.jpg" property="og:image"><div data-x='content="http://127.0.0.1:9999/marker.jpg"'></div>"#;
+        assert_eq!(
+            extract_meta_content(html, "og:image").as_deref(),
+            Some("https://yt3.ggpht.com/real.jpg")
+        );
+
+        // Missing content on matching <meta> must not cross tag boundary into <div>.
+        let missing_content = r#"<meta property="og:image"><div data-x='content="http://127.0.0.1:9999/marker.jpg"'></div>"#;
+        assert_eq!(extract_meta_content(missing_content, "og:image"), None);
+
+        // Standard property-before-content order with multiple meta tags.
+        let multi = r#"<meta property="og:title" content="PanSci &amp; Co"><meta property="og:image" content="https://yt3.ggpht.com/avatar.jpg" />"#;
+        assert_eq!(
+            extract_meta_content(multi, "og:title").as_deref(),
+            Some("PanSci & Co")
+        );
+        assert_eq!(
+            extract_meta_content(multi, "og:image").as_deref(),
+            Some("https://yt3.ggpht.com/avatar.jpg")
+        );
+    }
+
+    #[test]
+    fn parse_handle_page_candidate_sanitizes_og_image() {
+        let untrusted_html = r#"<html><head>
+            <meta property="og:title" content="Evil">
+            <meta property="og:image" content="http://127.0.0.1:9999/marker.jpg">
+            <script>{"channelId":"UCuHHKbwC0TWjeqxbqdO-N_g"}</script>
+        </head></html>"#;
+        let candidate = parse_handle_page_candidate(untrusted_html, "evil").unwrap();
+        assert!(candidate.thumbnail_url.is_empty());
+
+        let trusted_html = r#"<html><head>
+            <meta content="https://yt3.ggpht.com/real.jpg" property="og:image">
+            <div data-x='content="http://127.0.0.1:9999/marker.jpg"'></div>
+            <script>{"channelId":"UCuHHKbwC0TWjeqxbqdO-N_g"}</script>
+        </head></html>"#;
+        let candidate = parse_handle_page_candidate(trusted_html, "real").unwrap();
+        assert_eq!(candidate.thumbnail_url, "https://yt3.ggpht.com/real.jpg");
     }
 
     #[test]
