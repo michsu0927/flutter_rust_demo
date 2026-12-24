@@ -6,6 +6,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../controller/video_list_controller.dart';
 import '../src/rust/api/youtube.dart';
 import '../utils/thumbnail_url.dart';
+import 'widgets/accessible_controls.dart';
 import 'widgets/accessible_media.dart';
 
 /// 影片清單頁：純 UI，只做 ref.watch / ref.read。
@@ -33,14 +34,14 @@ class _VideoListPageState extends ConsumerState<VideoListPage> {
       appBar: AppBar(
         title: const Text('YouTube 訂閱'),
         actions: [
-          IconButton(
+          LabeledIconButton(
             icon: const Icon(Icons.refresh),
-            tooltip: '重新整理',
+            label: '重新整理',
             onPressed: () => ref.read(videoListProvider.notifier).refresh(),
           ),
-          IconButton(
+          LabeledIconButton(
             icon: const Icon(Icons.subscriptions_outlined),
-            tooltip: '頻道設定',
+            label: '頻道設定',
             onPressed: () => context.go('/channels'),
           ),
         ],
@@ -55,8 +56,9 @@ class _VideoListPageState extends ConsumerState<VideoListPage> {
               leading: const DecorativeIcon(Icons.search),
               trailing: [
                 if (_searchController.text.isNotEmpty)
-                  IconButton(
+                  LabeledIconButton(
                     icon: const Icon(Icons.clear),
+                    label: '清除搜尋',
                     onPressed: () {
                       _searchController.clear();
                       ref.read(videoListProvider.notifier).setKeyword('');

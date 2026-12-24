@@ -7,6 +7,7 @@ import '../controller/subscriptions_controller.dart';
 import '../service/youtube_service.dart';
 import '../src/rust/api/youtube.dart' show ChannelCandidate;
 import '../utils/thumbnail_url.dart';
+import 'widgets/accessible_controls.dart';
 import 'widgets/accessible_media.dart';
 
 /// 頻道設定頁：預設頻道 + 使用者新增（最多 [maxUserChannels] 個）。
@@ -137,8 +138,9 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
     return Scaffold(
       appBar: AppBar(
         title: const Text('頻道設定'),
-        leading: IconButton(
+        leading: LabeledIconButton(
           icon: const Icon(Icons.arrow_back),
+          label: '返回影片清單',
           onPressed: () => context.go('/'),
         ),
       ),
@@ -181,9 +183,10 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
                     subtitle: Text(channel.channelId),
                     trailing: channel.isSeed
                         ? const Chip(label: Text('預設'))
-                        : IconButton(
+                        : LabeledIconButton(
                             icon: const Icon(Icons.delete_outline),
-                            tooltip: '刪除',
+                            label: '刪除',
+                            semanticLabel: '刪除 ${channel.name}',
                             onPressed: () => ref
                                 .read(subscriptionsProvider.notifier)
                                 .removeChannel(channel.channelId),
@@ -310,25 +313,26 @@ class _CandidateTile extends StatelessWidget {
       if (candidate.description.isNotEmpty) candidate.description,
     ];
     final hasSafeThumbnail = isSafeThumbnailUrl(candidate.thumbnailUrl);
-    return MergeSemantics(
-      child: ListTile(
-        leading: DecorativeAvatar(
-          imageUrl: hasSafeThumbnail ? candidate.thumbnailUrl.trim() : '',
-          fallbackIcon: Icons.smart_display_outlined,
-        ),
-        title: Text(candidate.title),
-        subtitle: subtitleParts.isEmpty
-            ? null
-            : Text(
-                subtitleParts.join(' · '),
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-              ),
-        trailing: alreadySubscribed
-            ? const Chip(label: Text('已訂閱'))
-            : const DecorativeIcon(Icons.add_circle_outline),
-        onTap: alreadySubscribed ? null : onTap,
+    return SemanticActionTile(
+      leading: DecorativeAvatar(
+        imageUrl: hasSafeThumbnail ? candidate.thumbnailUrl.trim() : '',
+        fallbackIcon: Icons.smart_display_outlined,
       ),
+      title: Text(candidate.title),
+      subtitle: subtitleParts.isEmpty
+          ? null
+          : Text(
+              subtitleParts.join(' · '),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
+      trailing: alreadySubscribed
+          ? const Chip(label: Text('已訂閱'))
+          : const DecorativeIcon(Icons.add_circle_outline),
+      actionLabel: alreadySubscribed ? null : '加入訂閱：${candidate.title}',
+      excludeLeadingSemantics: false,
+      excludeTrailingSemantics: false,
+      onTap: alreadySubscribed ? null : onTap,
     );
   }
 }
