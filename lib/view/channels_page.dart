@@ -6,6 +6,7 @@ import '../config/subscriptions_config.dart';
 import '../controller/subscriptions_controller.dart';
 import '../service/youtube_service.dart';
 import '../src/rust/api/youtube.dart' show ChannelCandidate;
+import 'widgets/accessible_media.dart';
 
 /// 頻道設定頁：預設頻道 + 使用者新增（最多 [maxUserChannels] 個）。
 ///
@@ -147,7 +148,7 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
               children: [
                 for (final channel in channels)
                   ListTile(
-                    leading: Icon(
+                    leading: DecorativeIcon(
                       channel.isSeed
                           ? Icons.push_pin_outlined
                           : Icons.person_outline,
@@ -190,7 +191,7 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
                     height: 18,
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
-                : const Icon(Icons.search),
+                : const DecorativeIcon(Icons.search),
             label: Text(
               _searching
                   ? '搜尋中…'
@@ -260,30 +261,25 @@ class _CandidateTile extends StatelessWidget {
       if (candidate.subscriberText.isNotEmpty) candidate.subscriberText,
       if (candidate.description.isNotEmpty) candidate.description,
     ];
-    return ListTile(
-      leading: CircleAvatar(
-        backgroundImage: candidate.thumbnailUrl.isEmpty
+    return MergeSemantics(
+      child: ListTile(
+        leading: DecorativeAvatar(
+          imageUrl: candidate.thumbnailUrl,
+          fallbackIcon: Icons.smart_display_outlined,
+        ),
+        title: Text(candidate.title),
+        subtitle: subtitleParts.isEmpty
             ? null
-            : NetworkImage(candidate.thumbnailUrl),
-        onBackgroundImageError: candidate.thumbnailUrl.isEmpty
-            ? null
-            : (_, _) {},
-        child: candidate.thumbnailUrl.isEmpty
-            ? const Icon(Icons.smart_display_outlined)
-            : null,
+            : Text(
+                subtitleParts.join(' · '),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+        trailing: alreadySubscribed
+            ? const Chip(label: Text('已訂閱'))
+            : const DecorativeIcon(Icons.add_circle_outline),
+        onTap: alreadySubscribed ? null : onTap,
       ),
-      title: Text(candidate.title),
-      subtitle: subtitleParts.isEmpty
-          ? null
-          : Text(
-              subtitleParts.join(' · '),
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-            ),
-      trailing: alreadySubscribed
-          ? const Chip(label: Text('已訂閱'))
-          : const Icon(Icons.add_circle_outline),
-      onTap: alreadySubscribed ? null : onTap,
     );
   }
 }
