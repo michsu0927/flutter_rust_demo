@@ -225,6 +225,91 @@ pub fn merge_and_filter(videos: Vec<Video>, keyword: String) -> Vec<Video> {
     out
 }
 
+const YOUTUBE_HOST: &str = "www.youtube.com";
+const YOUTUBE_FEED_PATH: &str = "/feeds/videos.xml";
+const MAX_HTML_REDIRECTS: usize = 3;
+
+fn validate_youtube_origin(raw: &str) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw).map_err(|e| format!("無效的 URL：{e}"))?;
+    if parsed.scheme() != "https" {
+        return Err(format!("僅允許 https 協定，收到：{}", parsed.scheme()));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("URL 不可包含認證資訊".to_string());
+    }
+    match parsed.host() {
+        Some(url::Host::Domain(host)) if host == YOUTUBE_HOST => {}
+        _ => {
+            return Err(format!(
+                "僅允許 {YOUTUBE_HOST} 主機，收到：{}",
+                parsed.host_str().unwrap_or("<empty>")
+            ));
+        }
+    }
+    if parsed.port().is_some() {
+        return Err("URL 不可指定自訂埠號".to_string());
+    }
+    Ok(parsed)
+}
+
+fn validate_youtube_feed_url(raw: &str) -> Result<url::Url, String> {
+    let parsed = validate_youtube_origin(raw)?;
+    if parsed.path() != YOUTUBE_FEED_PATH {
+        return Err(format!(
+            "僅允許 {YOUTUBE_FEED_PATH} 路徑，收到：{}",
+            parsed.path()
+        ));
+    }
+    if parsed.fragment().is_some() {
+        return Err("Feed URL 不可包含 fragment".to_string());
+    }
+    let query = parsed
+        .query()
+        .ok_or_else(|| "Feed URL 缺少查詢參數".to_string())?;
+    let Some((key, value)) = query.split_once('=') else {
+        return Err("Feed URL 查詢參數格式無效".to_string());
+    };
+    if key != "channel_id" && key != "playlist_id" {
+        return Err(format!(
+            "Feed URL 僅允許 channel_id 或 playlist_id 參數，收到：{key}"
+        ));
+    }
+    if value.is_empty()
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("Feed URL 的 ID 參數無效".to_string());
+    }
+    Ok(parsed)
+}
+
+fn resolve_youtube_redirect(current: &url::Url, location: &str) -> Result<url::Url, String> {
+    let next = current
+        .join(location)
+        .map_err(|e| format!("無效的重導向目標：{e}"))?;
+    validate_youtube_origin(next.as_str())
+}
+
+fn fetch_feed_with_agent(agent: &ureq::Agent, url: &str) -> Result<Vec<Video>, String> {
+    let resp = agent
+        .get(url)
+        .set("User-Agent", FEED_USER_AGENT)
+        .call()
+        .map_err(|e| format!("{e}"))?;
+    let status = resp.status();
+    if (300..400).contains(&status) {
+        return Err(format!("拒絕 HTTP 重導向回應（狀態碼 {status}）"));
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("非預期的 HTTP 狀態碼：{status}"));
+    }
+    let xml = resp
+        .into_string()
+        .map_err(|e| format!("讀取回應失敗：{e}"))?;
+    parse_feed(xml)
+}
+
 /// 抓取多個 feed URL、合併並過濾。單一 feed 失敗不影響其他 feed；
 /// 全部失敗時才回傳錯誤（附各 feed 的失敗原因）。
 pub fn fetch_videos(feed_urls: Vec<String>, keyword: String) -> Result<Vec<Video>, String> {
@@ -237,14 +322,15 @@ pub fn fetch_videos(feed_urls: Vec<String>, keyword: String) -> Result<Vec<Video
     let mut all = Vec::new();
     let mut errors = Vec::new();
     for url in &feed_urls {
-        match agent.get(url).set("User-Agent", FEED_USER_AGENT).call() {
-            Ok(resp) => match resp.into_string() {
-                Ok(xml) => match parse_feed(xml) {
-                    Ok(mut videos) => all.append(&mut videos),
-                    Err(e) => errors.push(format!("{url}: {e}")),
-                },
-                Err(e) => errors.push(format!("{url}: 讀取回應失敗：{e}")),
-            },
+        let validated = match validate_youtube_feed_url(url) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                errors.push(format!("{url}: {e}"));
+                continue;
+            }
+        };
+        match fetch_feed_with_agent(agent, validated.as_str()) {
+            Ok(mut videos) => all.append(&mut videos),
             Err(e) => errors.push(format!("{url}: {e}")),
         }
     }
@@ -275,11 +361,13 @@ const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
 const MAX_CHANNEL_CANDIDATES: usize = 10;
 
 /// 全行程共用的 HTTP client，讓 keep-alive 連線池與 TLS session 在多次請求間復用。
+/// 停用自動重導向（`.redirects(0)`），由呼叫端明確驗證重導向目標。
 fn shared_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(15))
+            .redirects(0)
             .build()
     })
 }
@@ -320,14 +408,41 @@ pub fn search_channels(query: String) -> Result<Vec<ChannelCandidate>, String> {
 }
 
 fn fetch_html(agent: &ureq::Agent, url: &str) -> Result<String, String> {
-    agent
-        .get(url)
-        .set("User-Agent", BROWSER_USER_AGENT)
-        .set("Accept-Language", "zh-TW,zh;q=0.9,en;q=0.8")
-        .call()
-        .map_err(|e| format!("抓取 YouTube 頁面失敗：{e}"))?
-        .into_string()
-        .map_err(|e| format!("讀取 YouTube 回應失敗：{e}"))
+    let initial = validate_youtube_origin(url)?;
+    fetch_html_inner(agent, initial)
+}
+
+fn fetch_html_inner(agent: &ureq::Agent, mut current: url::Url) -> Result<String, String> {
+    for hop in 0..=MAX_HTML_REDIRECTS {
+        let resp = agent
+            .get(current.as_str())
+            .set("User-Agent", BROWSER_USER_AGENT)
+            .set("Accept-Language", "zh-TW,zh;q=0.9,en;q=0.8")
+            .call()
+            .map_err(|e| format!("抓取 YouTube 頁面失敗：{e}"))?;
+        let status = resp.status();
+        if (300..400).contains(&status) {
+            if hop == MAX_HTML_REDIRECTS {
+                return Err(format!(
+                    "YouTube 頁面重導向次數超過上限（{MAX_HTML_REDIRECTS}）"
+                ));
+            }
+            let location = resp.header("location").ok_or_else(|| {
+                format!("YouTube 重導向回應缺少 Location 標頭（狀態碼 {status}）")
+            })?;
+            current = resolve_youtube_redirect(&current, location)?;
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("抓取 YouTube 頁面失敗：非預期狀態碼 {status}"));
+        }
+        return resp
+            .into_string()
+            .map_err(|e| format!("讀取 YouTube 回應失敗：{e}"));
+    }
+    Err(format!(
+        "YouTube 頁面重導向次數超過上限（{MAX_HTML_REDIRECTS}）"
+    ))
 }
 
 fn fetch_handle_candidate(
@@ -806,6 +921,238 @@ mod tests {
     }
 
     #[test]
+    fn validate_youtube_feed_url_accepts_valid_urls() {
+        let valid_urls = [
+            feed_url_for_channel("UCuHHKbwC0TWjeqxbqdO-N_g".to_string(), false),
+            feed_url_for_channel("UCuHHKbwC0TWjeqxbqdO-N_g".to_string(), true),
+            feed_url_for_playlist("PL123_abc-XYZ".to_string()),
+        ];
+        for url in valid_urls {
+            assert!(
+                validate_youtube_feed_url(&url).is_ok(),
+                "expected valid feed URL: {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_youtube_feed_url_rejects_invalid_urls() {
+        let invalid_urls = [
+            // Cleartext HTTP
+            "http://www.youtube.com/feeds/videos.xml?channel_id=UCuHHKbwC0TWjeqxbqdO-N_g",
+            // Loopback / IP hosts
+            "http://127.0.0.1:8080/feeds/videos.xml?channel_id=UCuHHKbwC0TWjeqxbqdO-N_g",
+            "https://127.0.0.1/feeds/videos.xml?channel_id=UCuHHKbwC0TWjeqxbqdO-N_g",
+            "https://[::1]/feeds/videos.xml?channel_id=UCuHHKbwC0TWjeqxbqdO-N_g",
+            // Non-YouTube & trailing host tricks
+            "https://evil.example/feeds/videos.xml?channel_id=UCuHHKbwC0TWjeqxbqdO-N_g",
+            "https://www.youtube.com.evil.example/feeds/videos.xml?channel_id=UCuHHKbwC0TWjeqxbqdO-N_g",
+            "https://youtube.com/feeds/videos.xml?channel_id=UCuHHKbwC0TWjeqxbqdO-N_g",
+            "https://www.youtube.com./feeds/videos.xml?channel_id=UCuHHKbwC0TWjeqxbqdO-N_g",
+            // Embedded credentials (userinfo)
+            "https://user@www.youtube.com/feeds/videos.xml?channel_id=UCuHHKbwC0TWjeqxbqdO-N_g",
+            "https://user:pass@www.youtube.com/feeds/videos.xml?channel_id=UCuHHKbwC0TWjeqxbqdO-N_g",
+            "https://:pass@www.youtube.com/feeds/videos.xml?channel_id=UCuHHKbwC0TWjeqxbqdO-N_g",
+            // Non-default port
+            "https://www.youtube.com:8443/feeds/videos.xml?channel_id=UCuHHKbwC0TWjeqxbqdO-N_g",
+            // Unexpected path
+            "https://www.youtube.com/watch?channel_id=UCuHHKbwC0TWjeqxbqdO-N_g",
+            "https://www.youtube.com/feeds/other.xml?channel_id=UCuHHKbwC0TWjeqxbqdO-N_g",
+            "https://www.youtube.com/feeds/../feeds/other.xml?channel_id=UCuHHKbwC0TWjeqxbqdO-N_g",
+            // Missing / invalid / extra query params & fragment
+            "https://www.youtube.com/feeds/videos.xml",
+            "https://www.youtube.com/feeds/videos.xml?channel_id=",
+            "https://www.youtube.com/feeds/videos.xml?user=PanSci",
+            "https://www.youtube.com/feeds/videos.xml?channel_id=UC123&extra=1",
+            "https://www.youtube.com/feeds/videos.xml?channel_id=UC123&",
+            "https://www.youtube.com/feeds/videos.xml?channel_id=UC%20123",
+            "https://www.youtube.com/feeds/videos.xml?channel_id=UC123#frag",
+        ];
+        for url in invalid_urls {
+            assert!(
+                validate_youtube_feed_url(url).is_err(),
+                "expected invalid feed URL to be rejected: {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn fetch_videos_rejects_loopback_direct_and_redirect_without_connecting() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let hits_bg = Arc::clone(&hits);
+        let stop_bg = Arc::clone(&stop);
+        let server = thread::spawn(move || {
+            while !stop_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((_stream, _)) => {
+                        hits_bg.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let direct_url = format!("http://127.0.0.1:{port}/marker.xml");
+        let direct_res = fetch_videos(vec![direct_url], String::new());
+        let redirect_url = format!("http://127.0.0.1:{port}/redirect");
+        let redirect_res = fetch_videos(vec![redirect_url], String::new());
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = server.join();
+
+        assert!(direct_res.is_err(), "direct loopback URL must be rejected");
+        assert!(
+            redirect_res.is_err(),
+            "redirect loopback URL must be rejected"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "loopback listener must receive 0 connections"
+        );
+    }
+
+    #[test]
+    fn fetch_feed_with_agent_rejects_3xx_redirect_without_following() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let redirect_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits = Arc::new(AtomicUsize::new(0));
+
+        let redirect_hits_bg = Arc::clone(&redirect_hits);
+        let target_hits_bg = Arc::clone(&target_hits);
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /redirect ") {
+                    redirect_hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/redirected.xml\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    target_hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/redirect");
+        let res = fetch_feed_with_agent(shared_agent(), &url);
+        let _ = server.join();
+
+        assert!(res.is_err(), "302 redirect response must be rejected");
+        assert_eq!(redirect_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must not be requested"
+        );
+    }
+
+    #[test]
+    fn resolve_youtube_redirect_enforces_same_origin_https() {
+        let base = url::Url::parse("https://www.youtube.com/@OldHandle").unwrap();
+
+        let rel = resolve_youtube_redirect(&base, "/@NewHandle").expect("relative redirect");
+        assert_eq!(rel.as_str(), "https://www.youtube.com/@NewHandle");
+
+        let abs = resolve_youtube_redirect(&base, "https://www.youtube.com/@Canonical")
+            .expect("absolute same-origin redirect");
+        assert_eq!(abs.as_str(), "https://www.youtube.com/@Canonical");
+
+        for bad_location in [
+            "http://www.youtube.com/@NewHandle",
+            "https://evil.example/@NewHandle",
+            "//evil.example/@NewHandle",
+            "https://www.youtube.com.evil.example/@NewHandle",
+            "https://user@www.youtube.com/@NewHandle",
+            "https://www.youtube.com:8443/@NewHandle",
+            "http://127.0.0.1:8080/secret",
+        ] {
+            assert!(
+                resolve_youtube_redirect(&base, bad_location).is_err(),
+                "expected redirect target to be rejected: {bad_location}"
+            );
+        }
+    }
+
+    #[test]
+    fn fetch_html_rejects_disallowed_redirect_without_following() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+
+        assert!(
+            fetch_html(shared_agent(), "http://127.0.0.1:1/test").is_err(),
+            "fetch_html must reject non-YouTube/HTTP initial URLs"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_bg = Arc::clone(&target_hits);
+
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /redirect ") {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    target_hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let initial = url::Url::parse(&format!("http://127.0.0.1:{port}/redirect")).unwrap();
+        let res = fetch_html_inner(shared_agent(), initial);
+        let _ = server.join();
+
+        assert!(
+            res.is_err(),
+            "fetch_html_inner must reject redirect to non-YouTube/HTTP target"
+        );
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "disallowed redirect target must not be requested"
+        );
+    }
+
+    }
+
+    #[test]
     fn parse_feed_validates_video_ids() {
         let valid_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns="http://www.w3.org/2005/Atom">
@@ -984,8 +1331,10 @@ mod tests {
     fn fetch_videos_reuses_keep_alive_connection_across_calls() {
         let server = KeepAliveTestServer::start(SAMPLE, "application/atom+xml", 2);
 
-        let first = fetch_videos(vec![server.url.clone()], String::new()).expect("first fetch");
-        let second = fetch_videos(vec![server.url.clone()], String::new()).expect("second fetch");
+        // Call the post-validation transport helper directly because `fetch_videos`
+        // enforces the strict https://www.youtube.com allowlist and rejects loopback URLs.
+        let first = fetch_feed_with_agent(shared_agent(), &server.url).expect("first fetch");
+        let second = fetch_feed_with_agent(shared_agent(), &server.url).expect("second fetch");
         assert_eq!(first.len(), 2);
         assert_eq!(second.len(), 2);
 
@@ -1008,9 +1357,12 @@ mod tests {
     #[test]
     fn fetch_html_reuses_shared_agent_and_sets_browser_headers() {
         let server = KeepAliveTestServer::start(SEARCH_HTML, "text/html; charset=utf-8", 2);
+        let url = url::Url::parse(&server.url).expect("parse loopback url");
 
-        let first = fetch_html(shared_agent(), &server.url).expect("first html fetch");
-        let second = fetch_html(shared_agent(), &server.url).expect("second html fetch");
+        // Call the post-validation transport helper directly because `fetch_html`
+        // enforces the strict https://www.youtube.com allowlist and rejects loopback URLs.
+        let first = fetch_html_inner(shared_agent(), url.clone()).expect("first html fetch");
+        let second = fetch_html_inner(shared_agent(), url).expect("second html fetch");
         assert_eq!(first, SEARCH_HTML);
         assert_eq!(second, SEARCH_HTML);
 
