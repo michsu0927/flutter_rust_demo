@@ -7,6 +7,7 @@ import '../controller/subscriptions_controller.dart';
 import '../service/youtube_service.dart';
 import '../src/rust/api/youtube.dart' show ChannelCandidate;
 import '../utils/thumbnail_url.dart';
+import 'widgets/accessible_media.dart';
 
 /// 頻道設定頁：預設頻道 + 使用者新增（最多 [maxUserChannels] 個）。
 ///
@@ -21,15 +22,18 @@ class ChannelsPage extends ConsumerStatefulWidget {
 
 class _ChannelsPageState extends ConsumerState<ChannelsPage> {
   final _inputController = TextEditingController();
+  final _inputFocusNode = FocusNode();
 
   bool _searching = false;
   List<ChannelCandidate>? _candidates;
-  String? _searchError;
+  String? _inputError;
+  String? _liveErrorAnnouncement;
   String _searchedQuery = '';
 
   @override
   void dispose() {
     _inputController.dispose();
+    _inputFocusNode.dispose();
     super.dispose();
   }
 
@@ -39,11 +43,21 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
         .showSnackBar(SnackBar(content: Text(message)));
   }
 
+  void _setInputError(String message, {bool requestFocus = true}) {
+    setState(() {
+      _inputError = message;
+      _liveErrorAnnouncement = requestFocus ? null : message;
+    });
+    if (requestFocus) {
+      _inputFocusNode.requestFocus();
+    }
+  }
+
   /// 輸入是 channel ID / 網址就直接新增；否則當頻道名稱或 @handle 搜尋。
   Future<void> _addOrSearch() async {
     final input = _inputController.text.trim();
     if (input.isEmpty) {
-      _showMessage('請輸入頻道名稱、@handle、channel ID 或頻道網址。');
+      _setInputError('請輸入頻道名稱、@handle、channel ID 或頻道網址。');
       return;
     }
 
@@ -53,12 +67,13 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
           .addChannel(input);
       if (!mounted) return;
       if (error != null) {
-        _showMessage(error);
+        _setInputError(error);
       } else {
         _inputController.clear();
         setState(() {
           _candidates = null;
-          _searchError = null;
+          _inputError = null;
+          _liveErrorAnnouncement = null;
         });
         _showMessage('已新增頻道');
       }
@@ -67,7 +82,8 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
 
     setState(() {
       _searching = true;
-      _searchError = null;
+      _inputError = null;
+      _liveErrorAnnouncement = null;
       _candidates = null;
       _searchedQuery = input;
     });
@@ -76,10 +92,14 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
           .read(youtubeServiceProvider)
           .searchChannels(input);
       if (!mounted) return;
-      setState(() => _candidates = candidates);
+      setState(() {
+        _candidates = candidates;
+        _inputError = null;
+        _liveErrorAnnouncement = null;
+      });
     } catch (e) {
       if (!mounted) return;
-      setState(() => _searchError = '搜尋失敗：$e');
+      _setInputError('搜尋失敗：$e\n也可以改貼 channel ID 或頻道網址直接新增。');
     } finally {
       if (mounted) setState(() => _searching = false);
     }
@@ -91,12 +111,13 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
         .addChannelById(candidate.channelId, name: candidate.title);
     if (!mounted) return;
     if (error != null) {
-      _showMessage(error);
+      _setInputError(error, requestFocus: false);
     } else {
       _inputController.clear();
       setState(() {
         _candidates = null;
-        _searchError = null;
+        _inputError = null;
+        _liveErrorAnnouncement = null;
       });
       _showMessage('已新增頻道：${candidate.title}');
     }
@@ -132,7 +153,10 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
                 ref.read(longOnlyProvider.notifier).setLongOnly(value),
           ),
           const Divider(),
-          Text('訂閱頻道', style: Theme.of(context).textTheme.titleMedium),
+          _SectionHeading(
+            '訂閱頻道',
+            style: Theme.of(context).textTheme.titleMedium,
+          ),
           const SizedBox(height: 4),
           Text(
             remaining == null
@@ -148,7 +172,7 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
               children: [
                 for (final channel in channels)
                   ListTile(
-                    leading: Icon(
+                    leading: DecorativeIcon(
                       channel.isSeed
                           ? Icons.push_pin_outlined
                           : Icons.person_outline,
@@ -169,17 +193,37 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
             ),
           ),
           const Divider(),
-          Text('新增頻道', style: Theme.of(context).textTheme.titleMedium),
+          _SectionHeading(
+            '新增頻道',
+            style: Theme.of(context).textTheme.titleMedium,
+          ),
           const SizedBox(height: 8),
           TextField(
             controller: _inputController,
-            decoration: const InputDecoration(
+            focusNode: _inputFocusNode,
+            decoration: InputDecoration(
               labelText: '頻道名稱、@handle、Channel ID 或頻道網址',
               hintText: '例如：泛科學、@microsoft、UC...',
-              border: OutlineInputBorder(),
+              border: const OutlineInputBorder(),
+              errorText: _inputError,
+              errorMaxLines: 3,
             ),
+            onChanged: (_) {
+              if (_inputError != null || _liveErrorAnnouncement != null) {
+                setState(() {
+                  _inputError = null;
+                  _liveErrorAnnouncement = null;
+                });
+              }
+            },
             onSubmitted: (_) => _addOrSearch(),
           ),
+          if (_liveErrorAnnouncement != null)
+            Semantics(
+              liveRegion: true,
+              label: _liveErrorAnnouncement,
+              child: const SizedBox.shrink(),
+            ),
           const SizedBox(height: 8),
           FilledButton.icon(
             onPressed: ((remaining ?? 0) > 0 && !_searching)
@@ -191,7 +235,7 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
                     height: 18,
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
-                : const Icon(Icons.search),
+                : const DecorativeIcon(Icons.search),
             label: Text(
               _searching
                   ? '搜尋中…'
@@ -200,14 +244,6 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
                   : '已達新增上限',
             ),
           ),
-          if (_searchError != null) ...[
-            const SizedBox(height: 12),
-            Text(
-              _searchError!,
-              style: TextStyle(color: Theme.of(context).colorScheme.error),
-            ),
-            const Text('也可以改貼 channel ID 或頻道網址直接新增。'),
-          ],
           if (_candidates != null) ...[
             const SizedBox(height: 12),
             if (_candidates!.isEmpty)
@@ -216,7 +252,7 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
                 '或貼 channel ID / 頻道網址直接新增。',
               )
             else ...[
-              Text(
+              _SectionHeading(
                 '搜尋結果（點選加入訂閱）',
                 style: Theme.of(context).textTheme.titleSmall,
               ),
@@ -243,6 +279,18 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
   }
 }
 
+class _SectionHeading extends StatelessWidget {
+  const _SectionHeading(this.text, {this.style});
+
+  final String text;
+  final TextStyle? style;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(header: true, child: Text(text, style: style));
+  }
+}
+
 class _CandidateTile extends StatelessWidget {
   const _CandidateTile({
     required this.candidate,
@@ -262,28 +310,25 @@ class _CandidateTile extends StatelessWidget {
       if (candidate.description.isNotEmpty) candidate.description,
     ];
     final hasSafeThumbnail = isSafeThumbnailUrl(candidate.thumbnailUrl);
-    return ListTile(
-      leading: CircleAvatar(
-        backgroundImage: hasSafeThumbnail
-            ? NetworkImage(candidate.thumbnailUrl.trim())
-            : null,
-        onBackgroundImageError: hasSafeThumbnail ? (_, _) {} : null,
-        child: hasSafeThumbnail
+    return MergeSemantics(
+      child: ListTile(
+        leading: DecorativeAvatar(
+          imageUrl: hasSafeThumbnail ? candidate.thumbnailUrl.trim() : '',
+          fallbackIcon: Icons.smart_display_outlined,
+        ),
+        title: Text(candidate.title),
+        subtitle: subtitleParts.isEmpty
             ? null
-            : const Icon(Icons.smart_display_outlined),
+            : Text(
+                subtitleParts.join(' · '),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+        trailing: alreadySubscribed
+            ? const Chip(label: Text('已訂閱'))
+            : const DecorativeIcon(Icons.add_circle_outline),
+        onTap: alreadySubscribed ? null : onTap,
       ),
-      title: Text(candidate.title),
-      subtitle: subtitleParts.isEmpty
-          ? null
-          : Text(
-              subtitleParts.join(' · '),
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-            ),
-      trailing: alreadySubscribed
-          ? const Chip(label: Text('已訂閱'))
-          : const Icon(Icons.add_circle_outline),
-      onTap: alreadySubscribed ? null : onTap,
     );
   }
 }

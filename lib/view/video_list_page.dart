@@ -6,6 +6,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../controller/video_list_controller.dart';
 import '../src/rust/api/youtube.dart';
 import '../utils/thumbnail_url.dart';
+import 'widgets/accessible_media.dart';
 
 /// 影片清單頁：純 UI，只做 ref.watch / ref.read。
 class VideoListPage extends ConsumerStatefulWidget {
@@ -51,7 +52,7 @@ class _VideoListPageState extends ConsumerState<VideoListPage> {
             child: SearchBar(
               controller: _searchController,
               hintText: '搜尋標題 / 頻道 / 簡介',
-              leading: const Icon(Icons.search),
+              leading: const DecorativeIcon(Icons.search),
               trailing: [
                 if (_searchController.text.isNotEmpty)
                   IconButton(
@@ -113,37 +114,35 @@ class _VideoTile extends StatelessWidget {
         : video.published;
     final views = video.viewCount;
     final hasSafeThumbnail = isSafeThumbnailUrl(video.thumbnailUrl);
-    return ListTile(
-      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-      leading: ClipRRect(
-        borderRadius: BorderRadius.circular(8),
-        child: hasSafeThumbnail
-            ? Image.network(
-                video.thumbnailUrl.trim(),
-                width: 128,
-                height: 72,
-                fit: BoxFit.cover,
-                errorBuilder: (_, _, _) => const SizedBox(
+    return MergeSemantics(
+      child: ListTile(
+        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        leading: ClipRRect(
+          borderRadius: BorderRadius.circular(8),
+          child: hasSafeThumbnail
+              ? DecorativeNetworkImage(
+                  url: video.thumbnailUrl.trim(),
                   width: 128,
                   height: 72,
-                  child: Icon(Icons.ondemand_video_outlined),
+                  fit: BoxFit.cover,
+                  fallbackIcon: Icons.ondemand_video_outlined,
+                )
+              : const SizedBox(
+                  width: 128,
+                  height: 72,
+                  child: DecorativeIcon(Icons.ondemand_video_outlined),
                 ),
-              )
-            : const SizedBox(
-                width: 128,
-                height: 72,
-                child: Icon(Icons.ondemand_video_outlined),
-              ),
+        ),
+        title: Text(video.title, maxLines: 2, overflow: TextOverflow.ellipsis),
+        subtitle: Text(
+          [
+            video.channelName,
+            date,
+            if (views != null) '觀看 ${_formatCount(views)}',
+          ].join(' · '),
+        ),
+        onTap: () => _openExternally(context, video.url),
       ),
-      title: Text(video.title, maxLines: 2, overflow: TextOverflow.ellipsis),
-      subtitle: Text(
-        [
-          video.channelName,
-          date,
-          if (views != null) '觀看 ${_formatCount(views)}',
-        ].join(' · '),
-      ),
-      onTap: () => _openExternally(context, video.url),
     );
   }
 
@@ -179,7 +178,7 @@ class _ErrorView extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Icon(Icons.cloud_off_outlined, size: 48),
+            const DecorativeIcon(Icons.cloud_off_outlined, size: 48),
             const SizedBox(height: 12),
             Text(message, textAlign: TextAlign.center),
             const SizedBox(height: 16),
