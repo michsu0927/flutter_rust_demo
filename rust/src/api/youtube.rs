@@ -174,7 +174,7 @@ pub fn parse_feed(xml: String) -> Result<Vec<Video>, String> {
                             v.channel_name = v.channel_name.trim().to_string();
                             v.published = v.published.trim().to_string();
                             v.description = v.description.trim().to_string();
-                            if !v.video_id.is_empty() {
+                            if is_valid_video_id(&v.video_id) {
                                 v.url =
                                     format!("https://www.youtube.com/watch?v={}", v.video_id);
                                 videos.push(v);
@@ -478,6 +478,14 @@ fn extract_channel_id_from_handle_page(html: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// 檢查是否為合法的 11 字元 YouTube 影片 ID（ASCII 字母、數字、`-`、`_`）。
+fn is_valid_video_id(id: &str) -> bool {
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// 檢查字串是否為合法的 YouTube channel ID（`UC` + 22 個 ASCII 字母/數字/`-`/`_`）。
@@ -795,6 +803,83 @@ mod tests {
     #[test]
     fn fetch_with_no_urls_is_empty() {
         assert_eq!(fetch_videos(vec![], String::new()).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn parse_feed_validates_video_ids() {
+        let valid_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <yt:videoId>  abcDEF12345  </yt:videoId>
+    <title>Valid Trimmed Video</title>
+  </entry>
+  <entry>
+    <yt:videoId>aB_12-34_xy</yt:videoId>
+    <title>Valid Hyphen Underscore Video</title>
+  </entry>
+</feed>"#
+            .to_string();
+        let videos = parse_feed(valid_xml).expect("parse ok");
+        assert_eq!(videos.len(), 2);
+        assert_eq!(videos[0].video_id, "abcDEF12345");
+        assert_eq!(
+            videos[0].url,
+            "https://www.youtube.com/watch?v=abcDEF12345"
+        );
+        assert_eq!(videos[1].video_id, "aB_12-34_xy");
+        assert_eq!(
+            videos[1].url,
+            "https://www.youtube.com/watch?v=aB_12-34_xy"
+        );
+    }
+
+    #[test]
+    fn parse_feed_drops_malformed_video_ids() {
+        let injected_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <yt:videoId>abcDEF12345&amp;extra=marker#frag</yt:videoId>
+    <title>Test Video</title>
+  </entry>
+</feed>"#
+            .to_string();
+        let videos = parse_feed(injected_xml).expect("parse ok");
+        assert!(videos.is_empty());
+
+        let invalid_cases = [
+            "",
+            "short12345",
+            "tooLong12345",
+            "abcDEF12345#frag",
+            "abcDE 12345",
+            "abcDE/12345",
+            "abcDE?12345",
+            "abcDE&amp;12345",
+            "abcDEF1234一",
+        ];
+
+        for bad_id in invalid_cases {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <yt:videoId>{bad_id}</yt:videoId>
+    <title>Bad Video</title>
+  </entry>
+  <entry>
+    <yt:videoId>abcDEF12345</yt:videoId>
+    <title>Good Video</title>
+  </entry>
+</feed>"#
+            );
+            let parsed = parse_feed(xml).expect("parse ok");
+            assert_eq!(
+                parsed.len(),
+                1,
+                "malformed videoId `{bad_id}` should be dropped without failing valid entries"
+            );
+            assert_eq!(parsed[0].video_id, "abcDEF12345");
+        }
     }
 
     type HeaderList = Vec<(String, String)>;

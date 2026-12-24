@@ -139,8 +139,16 @@ class _VideoTile extends StatelessWidget {
   }
 
   Future<void> _openExternally(BuildContext context, String url) async {
+    final uri = parseValidYouTubeWatchUri(url);
+    if (uri == null) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('無法開啟連結：$url')));
+      }
+      return;
+    }
     final ok = await launchUrl(
-      Uri.parse(url),
+      uri,
       mode: LaunchMode.externalApplication,
     );
     if (!ok && context.mounted) {
@@ -148,6 +156,31 @@ class _VideoTile extends StatelessWidget {
           .showSnackBar(SnackBar(content: Text('無法開啟連結：$url')));
     }
   }
+}
+
+final RegExp _youtubeVideoIdPattern = RegExp(r'^[A-Za-z0-9_-]{11}$');
+
+/// 驗證外部開啟的 YouTube 影片網址，僅允許標準 `https://www.youtube.com/watch?v=<11字元ID>`。
+Uri? parseValidYouTubeWatchUri(String url) {
+  final uri = Uri.tryParse(url);
+  if (uri == null ||
+      uri.scheme != 'https' ||
+      uri.host != 'www.youtube.com' ||
+      uri.userInfo.isNotEmpty ||
+      uri.hasPort ||
+      uri.path != '/watch' ||
+      uri.hasFragment ||
+      uri.fragment.isNotEmpty) {
+    return null;
+  }
+  final params = uri.queryParametersAll;
+  if (params.length != 1) return null;
+  final videoIds = params['v'];
+  if (videoIds == null || videoIds.length != 1) return null;
+  final videoId = videoIds.single;
+  if (!_youtubeVideoIdPattern.hasMatch(videoId)) return null;
+  if (uri.query != 'v=$videoId') return null;
+  return uri;
 }
 
 String _formatCount(Object count) {
