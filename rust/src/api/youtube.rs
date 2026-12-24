@@ -7,6 +7,7 @@
 //!   當 playlist_id 用，見 [`feed_url_for_channel`]。
 
 use std::collections::HashSet;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use quick_xml::events::Event;
@@ -225,15 +226,12 @@ pub fn fetch_videos(feed_urls: Vec<String>, keyword: String) -> Result<Vec<Video
         return Ok(Vec::new());
     }
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(15))
-        .user_agent("flutter_rust_demo/0.1 (YouTube Atom feed reader)")
-        .build();
+    let agent = shared_agent();
 
     let mut all = Vec::new();
     let mut errors = Vec::new();
     for url in &feed_urls {
-        match agent.get(url).call() {
+        match agent.get(url).set("User-Agent", FEED_USER_AGENT).call() {
             Ok(resp) => match resp.into_string() {
                 Ok(xml) => match parse_feed(xml) {
                     Ok(mut videos) => all.append(&mut videos),
@@ -265,9 +263,20 @@ pub struct ChannelCandidate {
     pub subscriber_text: String,
 }
 
+const FEED_USER_AGENT: &str = "flutter_rust_demo/0.1 (YouTube Atom feed reader)";
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
     AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MAX_CHANNEL_CANDIDATES: usize = 10;
+
+/// 全行程共用的 HTTP client，讓 keep-alive 連線池與 TLS session 在多次請求間復用。
+fn shared_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(15))
+            .build()
+    })
+}
 
 /// 用頻道名稱或 `@handle` 搜尋頻道（不需要 Google API / API key）。
 ///
@@ -284,15 +293,12 @@ pub fn search_channels(query: String) -> Result<Vec<ChannelCandidate>, String> {
         return Ok(Vec::new());
     }
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(15))
-        .user_agent(BROWSER_USER_AGENT)
-        .build();
+    let agent = shared_agent();
 
     if let Some(handle) = query.strip_prefix('@') {
         let handle = handle.trim().trim_end_matches('/');
         if !handle.is_empty() {
-            if let Ok(candidate) = fetch_handle_candidate(&agent, handle) {
+            if let Ok(candidate) = fetch_handle_candidate(agent, handle) {
                 return Ok(vec![candidate]);
             }
             // handle 解析失敗就退回搜尋，讓使用者從候選清單挑。
@@ -303,13 +309,14 @@ pub fn search_channels(query: String) -> Result<Vec<ChannelCandidate>, String> {
         "https://www.youtube.com/results?search_query={}&sp=EgIQAg%3D%3D",
         percent_encode(query)
     );
-    let html = fetch_html(&agent, &url)?;
+    let html = fetch_html(agent, &url)?;
     Ok(parse_search_results(&html))
 }
 
 fn fetch_html(agent: &ureq::Agent, url: &str) -> Result<String, String> {
     agent
         .get(url)
+        .set("User-Agent", BROWSER_USER_AGENT)
         .set("Accept-Language", "zh-TW,zh;q=0.9,en;q=0.8")
         .call()
         .map_err(|e| format!("抓取 YouTube 頁面失敗：{e}"))?
@@ -689,5 +696,160 @@ mod tests {
     #[test]
     fn fetch_with_no_urls_is_empty() {
         assert_eq!(fetch_videos(vec![], String::new()).unwrap().len(), 0);
+    }
+
+    type HeaderList = Vec<(String, String)>;
+
+    struct KeepAliveTestServer {
+        url: String,
+        accepted_connections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        request_headers: std::sync::Arc<std::sync::Mutex<Vec<HeaderList>>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl KeepAliveTestServer {
+        fn start(body: &'static str, content_type: &'static str, expected_requests: usize) -> Self {
+            use std::io::{BufRead, BufReader, Write};
+            use std::net::TcpListener;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::{Arc, Mutex};
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let addr = listener.local_addr().expect("local addr");
+            let accepted_connections = Arc::new(AtomicUsize::new(0));
+            let request_headers = Arc::new(Mutex::new(Vec::new()));
+
+            let connections_clone = Arc::clone(&accepted_connections);
+            let headers_clone = Arc::clone(&request_headers);
+
+            let handle = std::thread::spawn(move || {
+                let mut served = 0;
+                while served < expected_requests {
+                    let (stream, _) = match listener.accept() {
+                        Ok(pair) => pair,
+                        Err(_) => break,
+                    };
+                    connections_clone.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut writer = stream.try_clone().expect("clone stream");
+                    let mut reader = BufReader::new(stream);
+
+                    while served < expected_requests {
+                        let mut request_line = String::new();
+                        match reader.read_line(&mut request_line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+
+                        let mut headers = Vec::new();
+                        loop {
+                            let mut line = String::new();
+                            match reader.read_line(&mut line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                                    if trimmed.is_empty() {
+                                        break;
+                                    }
+                                    if let Some((name, value)) = trimmed.split_once(':') {
+                                        headers.push((
+                                            name.trim().to_ascii_lowercase(),
+                                            value.trim().to_string(),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+
+                        headers_clone.lock().unwrap().push(headers);
+
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                            body.len()
+                        );
+                        writer
+                            .write_all(response.as_bytes())
+                            .expect("write response");
+                        writer.flush().expect("flush response");
+                        served += 1;
+                    }
+                }
+            });
+
+            Self {
+                url: format!("http://{addr}/test"),
+                accepted_connections,
+                request_headers,
+                handle: Some(handle),
+            }
+        }
+
+        fn join(mut self) -> (usize, Vec<HeaderList>) {
+            if let Some(handle) = self.handle.take() {
+                handle.join().expect("server thread finished cleanly");
+            }
+            let connections = self
+                .accepted_connections
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let headers = self.request_headers.lock().unwrap().clone();
+            (connections, headers)
+        }
+    }
+
+    #[test]
+    fn fetch_videos_reuses_keep_alive_connection_across_calls() {
+        let server = KeepAliveTestServer::start(SAMPLE, "application/atom+xml", 2);
+
+        let first = fetch_videos(vec![server.url.clone()], String::new()).expect("first fetch");
+        let second = fetch_videos(vec![server.url.clone()], String::new()).expect("second fetch");
+        assert_eq!(first.len(), 2);
+        assert_eq!(second.len(), 2);
+
+        let (connections, headers) = server.join();
+        assert_eq!(
+            connections, 1,
+            "consecutive fetch_videos calls should reuse a single pooled TCP connection"
+        );
+        assert_eq!(headers.len(), 2);
+        for req_headers in &headers {
+            let user_agents: Vec<&str> = req_headers
+                .iter()
+                .filter(|(k, _)| k == "user-agent")
+                .map(|(_, v)| v.as_str())
+                .collect();
+            assert_eq!(user_agents, vec![FEED_USER_AGENT]);
+        }
+    }
+
+    #[test]
+    fn fetch_html_reuses_shared_agent_and_sets_browser_headers() {
+        let server = KeepAliveTestServer::start(SEARCH_HTML, "text/html; charset=utf-8", 2);
+
+        let first = fetch_html(shared_agent(), &server.url).expect("first html fetch");
+        let second = fetch_html(shared_agent(), &server.url).expect("second html fetch");
+        assert_eq!(first, SEARCH_HTML);
+        assert_eq!(second, SEARCH_HTML);
+
+        let (connections, headers) = server.join();
+        assert_eq!(
+            connections, 1,
+            "consecutive fetch_html calls should reuse a single pooled TCP connection"
+        );
+        assert_eq!(headers.len(), 2);
+        for req_headers in &headers {
+            let user_agents: Vec<&str> = req_headers
+                .iter()
+                .filter(|(k, _)| k == "user-agent")
+                .map(|(_, v)| v.as_str())
+                .collect();
+            assert_eq!(user_agents, vec![BROWSER_USER_AGENT]);
+
+            let accept_langs: Vec<&str> = req_headers
+                .iter()
+                .filter(|(k, _)| k == "accept-language")
+                .map(|(_, v)| v.as_str())
+                .collect();
+            assert_eq!(accept_langs, vec!["zh-TW,zh;q=0.9,en;q=0.8"]);
+        }
     }
 }
