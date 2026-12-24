@@ -23,26 +23,39 @@ class SubscriptionsController extends AsyncNotifier<List<ChannelSubscription>> {
     if (raw != null) {
       try {
         final decoded = jsonDecode(raw) as List<dynamic>;
-        return [
-          for (final entry in decoded.take(maxUserChannels))
-            if (entry is Map<String, dynamic> && entry['channelId'] is String)
-              ChannelSubscription(
-                name: (entry['name'] as String?)?.trim().isNotEmpty == true
-                    ? entry['name'] as String
-                    : entry['channelId'] as String,
-                channelId: entry['channelId'] as String,
-              ),
-        ];
+        final channels = <ChannelSubscription>[];
+        for (final entry in decoded) {
+          if (channels.length >= maxUserChannels) break;
+          if (entry is! Map<String, dynamic> || entry['channelId'] is! String) {
+            continue;
+          }
+          final channelId = (entry['channelId'] as String).trim();
+          if (!isValidChannelId(channelId)) continue;
+          final rawName = (entry['name'] as String?)?.trim();
+          channels.add(
+            ChannelSubscription(
+              name: (rawName != null && rawName.isNotEmpty)
+                  ? rawName
+                  : channelId,
+              channelId: channelId,
+            ),
+          );
+        }
+        return channels;
       } catch (_) {
         // 損壞的本機資料就當作沒有使用者頻道，不讓 App 開不起來。
         return const [];
       }
     }
     final userIds = prefs.getStringList(_userChannelIdsKey) ?? const [];
-    return [
-      for (final id in userIds.take(maxUserChannels))
-        ChannelSubscription(name: id, channelId: id),
-    ];
+    final channels = <ChannelSubscription>[];
+    for (final rawId in userIds) {
+      if (channels.length >= maxUserChannels) break;
+      final id = rawId.trim();
+      if (!isValidChannelId(id)) continue;
+      channels.add(ChannelSubscription(name: id, channelId: id));
+    }
+    return channels;
   }
 
   /// 使用者已新增的頻道數。
@@ -67,8 +80,12 @@ class SubscriptionsController extends AsyncNotifier<List<ChannelSubscription>> {
   /// 以已知 channel ID 新增（直接輸入或搜尋候選點選都走這裡）。
   /// [name] 為顯示名稱（搜尋候選的頻道名），未給時先用 channel ID 顯示。
   Future<String?> addChannelById(String channelId, {String? name}) async {
+    final normalizedId = channelId.trim();
+    if (!isValidChannelId(normalizedId)) {
+      return '無效的 channel ID。請使用 UC 開頭、共 24 碼的頻道 ID。';
+    }
     final current = state.value ?? const <ChannelSubscription>[];
-    if (current.any((c) => c.channelId == channelId)) {
+    if (current.any((c) => c.channelId == normalizedId)) {
       return '這個頻道已經在訂閱清單裡了。';
     }
     if (remainingSlots <= 0) {
@@ -81,9 +98,9 @@ class SubscriptionsController extends AsyncNotifier<List<ChannelSubscription>> {
       ...current,
       ChannelSubscription(
         name: (displayName == null || displayName.isEmpty)
-            ? channelId
+            ? normalizedId
             : displayName,
-        channelId: channelId,
+        channelId: normalizedId,
       ),
     ];
     state = AsyncData(updated);
