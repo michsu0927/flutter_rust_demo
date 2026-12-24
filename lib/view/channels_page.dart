@@ -9,6 +9,7 @@ import '../src/rust/api/youtube.dart' show ChannelCandidate;
 import '../utils/thumbnail_url.dart';
 import 'widgets/accessible_controls.dart';
 import 'widgets/accessible_media.dart';
+import 'widgets/accessible_status_widgets.dart';
 
 /// 頻道設定頁：預設頻道 + 使用者新增（最多 [maxUserChannels] 個）。
 ///
@@ -168,8 +169,10 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
           ),
           const SizedBox(height: 8),
           subscriptions.when(
-            loading: () => const Center(child: CircularProgressIndicator()),
-            error: (error, _) => Text('載入失敗：$error'),
+            loading: () => const Center(
+              child: AccessibleLoadingIndicator(label: '正在載入訂閱頻道'),
+            ),
+            error: (error, _) => LiveStatusRegion(message: '載入失敗：$error'),
             data: (channels) => Column(
               children: [
                 for (final channel in channels)
@@ -233,10 +236,11 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
                 ? _addOrSearch
                 : null,
             icon: _searching
-                ? const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2),
+                ? const AccessibleLoadingIndicator(
+                    label: '正在搜尋頻道',
+                    liveRegion: false,
+                    size: 18,
+                    strokeWidth: 2,
                   )
                 : const DecorativeIcon(Icons.search),
             label: Text(
@@ -247,18 +251,31 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
                   : '已達新增上限',
             ),
           ),
+          if (_searching) ...[
+            const SizedBox(height: 12),
+            LiveStatusRegion(
+              message: '正在搜尋「$_searchedQuery」…',
+              style: Theme.of(context).textTheme.bodyMedium,
+            ),
+          ],
           if (_candidates != null) ...[
             const SizedBox(height: 12),
             if (_candidates!.isEmpty)
-              Text(
-                '找不到符合「$_searchedQuery」的頻道，請換個關鍵字，'
-                '或貼 channel ID / 頻道網址直接新增。',
+              LiveStatusRegion(
+                message:
+                    '找不到符合「$_searchedQuery」的頻道，請換個關鍵字，'
+                    '或貼 channel ID / 頻道網址直接新增。',
               )
             else ...[
               _SectionHeading(
                 '搜尋結果（點選加入訂閱）',
                 style: Theme.of(context).textTheme.titleSmall,
               ),
+              if (_liveErrorAnnouncement == null)
+                LiveStatusRegion(
+                  message: '找到 ${_candidates!.length} 個搜尋結果',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
               const SizedBox(height: 4),
               for (final candidate in _candidates!)
                 _CandidateTile(

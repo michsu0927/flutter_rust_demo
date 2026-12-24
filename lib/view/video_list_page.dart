@@ -8,6 +8,7 @@ import '../src/rust/api/youtube.dart';
 import '../utils/thumbnail_url.dart';
 import 'widgets/accessible_controls.dart';
 import 'widgets/accessible_media.dart';
+import 'widgets/accessible_status_widgets.dart';
 
 /// 影片清單頁：純 UI，只做 ref.watch / ref.read。
 class VideoListPage extends ConsumerStatefulWidget {
@@ -74,15 +75,22 @@ class _VideoListPageState extends ConsumerState<VideoListPage> {
           ),
           Expanded(
             child: videos.when(
-              loading: () => const Center(child: CircularProgressIndicator()),
-              error: (error, _) => _ErrorView(
-                message: '$error',
-                onRetry: () => ref.read(videoListProvider.notifier).refresh(),
+              loading: () => const Center(
+                child: AccessibleLoadingIndicator(label: '正在載入影片'),
               ),
+              error: (error, _) {
+                final text = '$error'.trim();
+                return AccessibleErrorView(
+                  message: text.isEmpty ? '載入影片失敗' : text,
+                  onRetry: () => ref.read(videoListProvider.notifier).refresh(),
+                );
+              },
               data: (list) {
                 if (list.isEmpty) {
                   return const Center(
-                    child: Text('沒有影片。試著清除搜尋關鍵字，或到頻道設定新增頻道。'),
+                    child: LiveStatusRegion(
+                      message: '沒有影片。試著清除搜尋關鍵字，或到頻道設定新增頻道。',
+                    ),
                   );
                 }
                 return RefreshIndicator(
@@ -197,30 +205,4 @@ String _formatCount(Object count) {
   final value = int.tryParse('$count') ?? 0;
   if (value >= 10000) return '${(value / 10000).toStringAsFixed(1)} 萬';
   return '$value';
-}
-
-class _ErrorView extends StatelessWidget {
-  const _ErrorView({required this.message, required this.onRetry});
-
-  final String message;
-  final VoidCallback onRetry;
-
-  @override
-  Widget build(BuildContext context) {
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const DecorativeIcon(Icons.cloud_off_outlined, size: 48),
-            const SizedBox(height: 12),
-            Text(message, textAlign: TextAlign.center),
-            const SizedBox(height: 16),
-            FilledButton(onPressed: onRetry, child: const Text('重試')),
-          ],
-        ),
-      ),
-    );
-  }
 }
