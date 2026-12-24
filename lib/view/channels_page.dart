@@ -131,7 +131,10 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
                 ref.read(longOnlyProvider.notifier).setLongOnly(value),
           ),
           const Divider(),
-          Text('訂閱頻道', style: Theme.of(context).textTheme.titleMedium),
+          _SectionHeading(
+            '訂閱頻道',
+            style: Theme.of(context).textTheme.titleMedium,
+          ),
           const SizedBox(height: 4),
           Text(
             remaining == null
@@ -168,7 +171,10 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
             ),
           ),
           const Divider(),
-          Text('新增頻道', style: Theme.of(context).textTheme.titleMedium),
+          _SectionHeading(
+            '新增頻道',
+            style: Theme.of(context).textTheme.titleMedium,
+          ),
           const SizedBox(height: 8),
           TextField(
             controller: _inputController,
@@ -215,7 +221,7 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
                 '或貼 channel ID / 頻道網址直接新增。',
               )
             else ...[
-              Text(
+              _SectionHeading(
                 '搜尋結果（點選加入訂閱）',
                 style: Theme.of(context).textTheme.titleSmall,
               ),
@@ -239,6 +245,18 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
         ],
       ),
     );
+  }
+}
+
+class _SectionHeading extends StatelessWidget {
+  const _SectionHeading(this.text, {this.style});
+
+  final String text;
+  final TextStyle? style;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(header: true, child: Text(text, style: style));
   }
 }
 
