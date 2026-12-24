@@ -6,6 +6,7 @@ import '../config/subscriptions_config.dart';
 import '../controller/subscriptions_controller.dart';
 import '../service/youtube_service.dart';
 import '../src/rust/api/youtube.dart' show ChannelCandidate;
+import '../utils/thumbnail_url.dart';
 import 'widgets/accessible_media.dart';
 
 /// 頻道設定頁：預設頻道 + 使用者新增（最多 [maxUserChannels] 個）。
@@ -308,10 +309,11 @@ class _CandidateTile extends StatelessWidget {
       if (candidate.subscriberText.isNotEmpty) candidate.subscriberText,
       if (candidate.description.isNotEmpty) candidate.description,
     ];
+    final hasSafeThumbnail = isSafeThumbnailUrl(candidate.thumbnailUrl);
     return MergeSemantics(
       child: ListTile(
         leading: DecorativeAvatar(
-          imageUrl: candidate.thumbnailUrl,
+          imageUrl: hasSafeThumbnail ? candidate.thumbnailUrl.trim() : '',
           fallbackIcon: Icons.smart_display_outlined,
         ),
         title: Text(candidate.title),
