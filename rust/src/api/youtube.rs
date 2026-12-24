@@ -37,17 +37,23 @@ pub fn feed_url_for_channel(channel_id: String, long_only: bool) -> String {
     let id = channel_id.trim();
     if long_only {
         if let Some(rest) = id.strip_prefix("UC") {
-            return format!("https://www.youtube.com/feeds/videos.xml?playlist_id=UULF{rest}");
+            return format!(
+                "https://www.youtube.com/feeds/videos.xml?playlist_id=UULF{}",
+                percent_encode(rest)
+            );
         }
     }
-    format!("https://www.youtube.com/feeds/videos.xml?channel_id={id}")
+    format!(
+        "https://www.youtube.com/feeds/videos.xml?channel_id={}",
+        percent_encode(id)
+    )
 }
 
 /// 由 playlist ID 組 feed URL（回傳清單順序前 15 支）。
 pub fn feed_url_for_playlist(playlist_id: String) -> String {
     format!(
         "https://www.youtube.com/feeds/videos.xml?playlist_id={}",
-        playlist_id.trim()
+        percent_encode(playlist_id.trim())
     )
 }
 
@@ -404,7 +410,7 @@ fn collect_channel_renderers(
 
 fn parse_channel_renderer(renderer: &serde_json::Value) -> Option<ChannelCandidate> {
     let channel_id = renderer.get("channelId")?.as_str()?.trim().to_string();
-    if channel_id.is_empty() {
+    if !is_valid_channel_id(&channel_id) {
         return None;
     }
     let title = text_of(renderer.get("title")).unwrap_or_default();
@@ -472,6 +478,16 @@ fn extract_channel_id_from_handle_page(html: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// 檢查字串是否為合法的 YouTube channel ID（`UC` + 22 個 ASCII 字母/數字/`-`/`_`）。
+fn is_valid_channel_id(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 24
+        && bytes.starts_with(b"UC")
+        && bytes[2..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
 }
 
 /// 取開頭的 `UC` + 22 個合法字元（共 24 字元）。
@@ -612,6 +628,89 @@ mod tests {
         assert_eq!(
             feed_url_for_playlist("PL123".to_string()),
             "https://www.youtube.com/feeds/videos.xml?playlist_id=PL123"
+        );
+    }
+
+    #[test]
+    fn feed_urls_percent_encode_injected_query_characters() {
+        let injected_channel = "UCaaaaaaaaaaaaaaaaaaaaaa&extra=marker";
+        let injected_playlist = "PL123&extra=marker";
+
+        let url_channel = feed_url_for_channel(injected_channel.to_string(), false);
+        let url_channel_long = feed_url_for_channel(injected_channel.to_string(), true);
+        let url_playlist = feed_url_for_playlist(injected_playlist.to_string());
+
+        assert!(!url_channel.contains("&extra=marker"));
+        assert!(!url_channel_long.contains("&extra=marker"));
+        assert!(!url_playlist.contains("&extra=marker"));
+        assert_eq!(
+            url_channel,
+            "https://www.youtube.com/feeds/videos.xml?channel_id=UCaaaaaaaaaaaaaaaaaaaaaa%26extra%3Dmarker"
+        );
+        assert_eq!(
+            url_channel_long,
+            "https://www.youtube.com/feeds/videos.xml?playlist_id=UULFaaaaaaaaaaaaaaaaaaaaaa%26extra%3Dmarker"
+        );
+        assert_eq!(
+            url_playlist,
+            "https://www.youtube.com/feeds/videos.xml?playlist_id=PL123%26extra%3Dmarker"
+        );
+
+        let tricky = "UCaaaaaaaaaaaaaaaaaaaaaa?a=1#frag with space";
+        for url in [
+            feed_url_for_channel(tricky.to_string(), false),
+            feed_url_for_channel(tricky.to_string(), true),
+            feed_url_for_playlist(tricky.to_string()),
+        ] {
+            let query = url.split_once('?').unwrap().1;
+            assert!(!query.contains('&'));
+            assert!(!query.contains('?'));
+            assert!(!query.contains('#'));
+            assert!(!query.chars().any(char::is_whitespace));
+        }
+    }
+
+    #[test]
+    fn valid_channel_id_checks_exact_format() {
+        assert!(is_valid_channel_id("UCuHHKbwC0TWjeqxbqdO-N_g"));
+        assert!(is_valid_channel_id("UCaaaaaaaaaaaaaaaaaaaaaa"));
+        assert!(!is_valid_channel_id(""));
+        assert!(!is_valid_channel_id("UCaaaaaaaaaaaaaaaaaaaaa")); // 23 chars
+        assert!(!is_valid_channel_id("UCaaaaaaaaaaaaaaaaaaaaaaa")); // 25 chars
+        assert!(!is_valid_channel_id("PLaaaaaaaaaaaaaaaaaaaaaa")); // wrong prefix
+        assert!(!is_valid_channel_id(
+            "UCaaaaaaaaaaaaaaaaaaaaaa&extra=marker"
+        ));
+        assert!(!is_valid_channel_id("UCaaaaaaaaaaaaaaaaaaaaa!"));
+    }
+
+    #[test]
+    fn parse_channel_renderer_rejects_malformed_channel_ids() {
+        let malformed = serde_json::json!({
+            "channelId": "UCaaaaaaaaaaaaaaaaaaaaaa&extra=marker",
+            "title": { "simpleText": "Injected" }
+        });
+        assert!(parse_channel_renderer(&malformed).is_none());
+
+        let too_short = serde_json::json!({
+            "channelId": "UC1234",
+            "title": { "simpleText": "Short" }
+        });
+        assert!(parse_channel_renderer(&too_short).is_none());
+
+        let wrong_prefix = serde_json::json!({
+            "channelId": "PLaaaaaaaaaaaaaaaaaaaaaa",
+            "title": { "simpleText": "Playlist" }
+        });
+        assert!(parse_channel_renderer(&wrong_prefix).is_none());
+
+        let valid = serde_json::json!({
+            "channelId": "UCuHHKbwC0TWjeqxbqdO-N_g",
+            "title": { "simpleText": "PanSci" }
+        });
+        assert_eq!(
+            parse_channel_renderer(&valid).map(|c| c.channel_id),
+            Some("UCuHHKbwC0TWjeqxbqdO-N_g".to_string())
         );
     }
 
