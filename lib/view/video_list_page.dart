@@ -5,6 +5,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../controller/video_list_controller.dart';
 import '../src/rust/api/youtube.dart';
+import '../utils/thumbnail_url.dart';
 import 'widgets/accessible_media.dart';
 
 /// 影片清單頁：純 UI，只做 ref.watch / ref.read。
@@ -112,18 +113,25 @@ class _VideoTile extends StatelessWidget {
         ? video.published.substring(0, 10)
         : video.published;
     final views = video.viewCount;
+    final hasSafeThumbnail = isSafeThumbnailUrl(video.thumbnailUrl);
     return MergeSemantics(
       child: ListTile(
         contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
         leading: ClipRRect(
           borderRadius: BorderRadius.circular(8),
-          child: DecorativeNetworkImage(
-            url: video.thumbnailUrl,
-            width: 128,
-            height: 72,
-            fit: BoxFit.cover,
-            fallbackIcon: Icons.ondemand_video_outlined,
-          ),
+          child: hasSafeThumbnail
+              ? DecorativeNetworkImage(
+                  url: video.thumbnailUrl.trim(),
+                  width: 128,
+                  height: 72,
+                  fit: BoxFit.cover,
+                  fallbackIcon: Icons.ondemand_video_outlined,
+                )
+              : const SizedBox(
+                  width: 128,
+                  height: 72,
+                  child: DecorativeIcon(Icons.ondemand_video_outlined),
+                ),
         ),
         title: Text(video.title, maxLines: 2, overflow: TextOverflow.ellipsis),
         subtitle: Text(
