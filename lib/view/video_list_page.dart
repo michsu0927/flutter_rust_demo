@@ -5,6 +5,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../controller/video_list_controller.dart';
 import '../src/rust/api/youtube.dart';
+import 'widgets/accessible_media.dart';
 import 'widgets/accessible_status_widgets.dart';
 
 /// 影片清單頁：純 UI，只做 ref.watch / ref.read。
@@ -51,7 +52,7 @@ class _VideoListPageState extends ConsumerState<VideoListPage> {
             child: SearchBar(
               controller: _searchController,
               hintText: '搜尋標題 / 頻道 / 簡介',
-              leading: const Icon(Icons.search),
+              leading: const DecorativeIcon(Icons.search),
               trailing: [
                 if (_searchController.text.isNotEmpty)
                   IconButton(
@@ -119,31 +120,29 @@ class _VideoTile extends StatelessWidget {
         ? video.published.substring(0, 10)
         : video.published;
     final views = video.viewCount;
-    return ListTile(
-      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-      leading: ClipRRect(
-        borderRadius: BorderRadius.circular(8),
-        child: Image.network(
-          video.thumbnailUrl,
-          width: 128,
-          height: 72,
-          fit: BoxFit.cover,
-          errorBuilder: (_, _, _) => const SizedBox(
+    return MergeSemantics(
+      child: ListTile(
+        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        leading: ClipRRect(
+          borderRadius: BorderRadius.circular(8),
+          child: DecorativeNetworkImage(
+            url: video.thumbnailUrl,
             width: 128,
             height: 72,
-            child: Icon(Icons.ondemand_video_outlined),
+            fit: BoxFit.cover,
+            fallbackIcon: Icons.ondemand_video_outlined,
           ),
         ),
+        title: Text(video.title, maxLines: 2, overflow: TextOverflow.ellipsis),
+        subtitle: Text(
+          [
+            video.channelName,
+            date,
+            if (views != null) '觀看 ${_formatCount(views)}',
+          ].join(' · '),
+        ),
+        onTap: () => _openExternally(context, video.url),
       ),
-      title: Text(video.title, maxLines: 2, overflow: TextOverflow.ellipsis),
-      subtitle: Text(
-        [
-          video.channelName,
-          date,
-          if (views != null) '觀看 ${_formatCount(views)}',
-        ].join(' · '),
-      ),
-      onTap: () => _openExternally(context, video.url),
     );
   }
 

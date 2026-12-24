@@ -1,5 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
+import 'accessible_media.dart';
+
 /// 具備無障礙語意標籤與即時區域（live region）的載入指示器。
 ///
 /// 強制要求非空的 [label]，確保螢幕閱讀器能朗讀進度用途（WCAG 2.2 SC 4.1.2）。
@@ -113,7 +115,7 @@ class AccessibleErrorView extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Icon(Icons.cloud_off_outlined, size: 48),
+            const DecorativeIcon(Icons.cloud_off_outlined, size: 48),
             const SizedBox(height: 12),
             LiveStatusRegion(message: message, textAlign: TextAlign.center),
             const SizedBox(height: 16),

@@ -26,6 +26,23 @@ void main() {
     });
   });
 
+  group('isValidChannelId', () {
+    test('accepts valid 24-character UC channel IDs', () {
+      expect(isValidChannelId('UCuHHKbwC0TWjeqxbqdO-N_g'), isTrue);
+      expect(isValidChannelId('  UCaaaaaaaaaaaaaaaaaaaaaa  '), isTrue);
+    });
+
+    test('rejects injected, short, or non-UC IDs', () {
+      expect(
+        isValidChannelId('UCaaaaaaaaaaaaaaaaaaaaaa&extra=marker'),
+        isFalse,
+      );
+      expect(isValidChannelId('UCaaaaaaaaaaaaaaaaaaaaa'), isFalse);
+      expect(isValidChannelId('PLaaaaaaaaaaaaaaaaaaaaaa'), isFalse);
+      expect(isValidChannelId(''), isFalse);
+    });
+  });
+
   test('seed channels are the user-chosen defaults', () {
     expect(seedChannels.map((c) => c.channelId), [
       'UCuHHKbwC0TWjeqxbqdO-N_g',

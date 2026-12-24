@@ -269,7 +269,7 @@ void main() {
           final resultsNode = tester.getSemantics(
             find.byType(LiveStatusRegion),
           );
-          expect(resultsNode.label, '找到 2 個搜尋結果（點選加入訂閱）');
+          expect(resultsNode.label, '找到 2 個搜尋結果');
           expect(resultsNode.flagsCollection.isLiveRegion, isTrue);
 
           final candidateTileNode = tester.getSemantics(
@@ -292,7 +292,7 @@ void main() {
           );
           expect(emptyNode.flagsCollection.isLiveRegion, isTrue);
 
-          // 4. Inline search error: _searchError announced via liveRegion.
+          // 4. Search error: bound to TextField errorText with focus on the field.
           searchCompleter = Completer<List<ChannelCandidate>>();
           await tester.enterText(find.byType(TextField), '觸發錯誤');
           await tester.testTextInput.receiveAction(TextInputAction.done);
@@ -302,9 +302,9 @@ void main() {
           );
           await tester.pumpAndSettle();
 
-          final errorNode = tester.getSemantics(find.byType(LiveStatusRegion));
-          expect(errorNode.label, '搜尋失敗：搜尋頻道失敗：逾時');
-          expect(errorNode.flagsCollection.isLiveRegion, isTrue);
+          final textField = tester.widget<TextField>(find.byType(TextField));
+          expect(textField.decoration?.errorText, contains('搜尋失敗：搜尋頻道失敗：逾時'));
+          expect(textField.focusNode?.hasFocus, isTrue);
         } finally {
           handle.dispose();
         }
