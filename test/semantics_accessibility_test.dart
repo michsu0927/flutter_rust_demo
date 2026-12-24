@@ -6,6 +6,7 @@ import 'package:flutter_rust_demo/service/youtube_service.dart';
 import 'package:flutter_rust_demo/src/rust/api/youtube.dart';
 import 'package:flutter_rust_demo/view/channels_page.dart';
 import 'package:flutter_rust_demo/view/video_list_page.dart';
+import 'package:flutter_rust_demo/view/widgets/accessible_controls.dart';
 import 'package:flutter_rust_demo/view/widgets/accessible_media.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -251,11 +252,15 @@ void main() {
             findsNothing,
           );
 
-          final deleteButton = find.byTooltip('刪除');
+          final deleteButton = find.ancestor(
+            of: find.byIcon(Icons.delete_outline),
+            matching: find.byType(LabeledIconButton),
+          );
           expect(deleteButton, findsOneWidget);
           final deleteNode = tester.getSemantics(deleteButton);
           final deleteData = deleteNode.getSemanticsData();
-          expect(deleteData.tooltip, '刪除');
+          expect(deleteData.label, '刪除 Flutter 官方');
+          expect(deleteData.tooltip, isEmpty);
           expect(deleteData.hasAction(SemanticsAction.tap), isTrue);
 
           // SwitchListTile retains its toggle semantics.
@@ -365,16 +370,24 @@ void main() {
           );
 
           // Unsubscribed candidate tile merges into one tappable row.
-          final flutterTile = find.widgetWithText(ListTile, 'Flutter');
+          final flutterTile = find.ancestor(
+            of: find.widgetWithText(ListTile, 'Flutter'),
+            matching: find.byType(MergeSemantics),
+          );
           expect(flutterTile, findsOneWidget);
           final flutterNode = tester.getSemantics(flutterTile);
           final flutterData = flutterNode.getSemanticsData();
+          expect(flutterData.label, contains('加入訂閱：Flutter'));
           expect(flutterData.label, contains('Flutter'));
           expect(flutterData.label, contains('@flutterdev'));
           expect(flutterData.label, contains('60萬位訂閱者'));
           expect(flutterData.label, contains('Official Flutter channel'));
           expect(flutterData.hasAction(SemanticsAction.tap), isTrue);
-          expect(flutterNode.childrenCount, 0);
+          expect(flutterNode.mergeAllDescendantsIntoThisNode, isTrue);
+          flutterNode.visitChildren((child) {
+            expect(child.isMergedIntoParent, isTrue);
+            return true;
+          });
 
           // Already-subscribed candidate tile merges title, subtitle, and '已訂閱'
           // into a single non-tappable semantics node.
