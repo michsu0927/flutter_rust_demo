@@ -5,7 +5,7 @@ import '../src/rust/api/youtube.dart';
 import 'subscriptions_controller.dart';
 
 /// 影片清單狀態：抓取所有訂閱頻道的 feed 後合併排序，
-/// 關鍵字過濾在 Rust 端對已抓取的清單執行（不重新抓 feed）。
+/// 關鍵字過濾在 Dart 端對已抓取的清單執行（不重新抓 feed，也不跨 FFI）。
 class VideoListController extends AsyncNotifier<List<Video>> {
   String _keyword = '';
   List<Video> _allVideos = const [];
@@ -21,6 +21,7 @@ class VideoListController extends AsyncNotifier<List<Video>> {
       channelIds: subscriptions.map((c) => c.channelId).toList(),
       longOnly: longOnly,
     );
+    if (_keyword.isEmpty) return _allVideos;
     return service.filterVideos(_allVideos, _keyword);
   }
 
@@ -31,10 +32,14 @@ class VideoListController extends AsyncNotifier<List<Video>> {
   }
 
   /// 設定關鍵字並過濾目前清單（空字串 = 全部）。
-  Future<void> setKeyword(String keyword) async {
+  void setKeyword(String keyword) {
     _keyword = keyword.trim();
+    if (_keyword.isEmpty) {
+      state = AsyncData(_allVideos);
+      return;
+    }
     final service = ref.read(youtubeServiceProvider);
-    state = AsyncData(await service.filterVideos(_allVideos, _keyword));
+    state = AsyncData(service.filterVideos(_allVideos, _keyword));
   }
 }
 
